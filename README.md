@@ -9,6 +9,16 @@
 - 版本：`0.2.0`（构建号 `20261210.4`）
 - 许可：MIT
 
+## 下载
+
+最新版：**ArkeQuickSwitch v0.2.0（Build 20261210.4）**
+
+- [下载 ArkeQuickSwitch-v0.2.0.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.2.0/ArkeQuickSwitch-v0.2.0.exe)
+- 单文件，免安装；Windows 10/11 x64。
+- SHA256：`2b5c55462ac3a73b308ceece8c5a13882c16e2d6ec534961397ce6374636611b`
+- 未签名；SmartScreen 可能提示，源码可自行审计/重建。
+- `settings.ini` 可选：需要改配置时，把 `settings.example.ini` 复制为 `settings.ini` 放在 exe 同目录。
+
 ## 功能
 
 | 功能 | 操作 |
