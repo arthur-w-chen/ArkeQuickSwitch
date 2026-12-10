@@ -42,6 +42,7 @@
 - 目标对话框是**标准 Windows 打开/保存对话框**（顶层类 `#32770`，含 `DUIViewWndClassName` 或 `SHELLDLL_DefView`）
 - 非管理员权限即可；若 Arke 以管理员运行，读取可能受 UIPI 限制
 - Windows Terminal 可选（没有时回退 PowerShell/cmd）
+- 系统注册了 vcruntime140.dll，或在 ArkeQuickSwitch 文件夹里拷贝一份 vcruntime140.dll。
 
 ## 构建
 
