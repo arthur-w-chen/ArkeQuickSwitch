@@ -15,13 +15,13 @@ use std::time::Duration;
 use serde_json::Value;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-    RECT, WPARAM,
+    GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HLOCAL, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetObjectW, GetStockObject, MonitorFromWindow,
-    DEFAULT_GUI_FONT, FONT_CHARSET, HBRUSH, HFONT, HGDIOBJ, LOGFONTW, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetObjectW, GetStockObject,
+    MonitorFromWindow, DEFAULT_GUI_FONT, FONT_CHARSET, HBRUSH, HFONT, HGDIOBJ, LOGFONTW,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,21 +29,21 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::Dialogs::{
-    ChooseFontW, CHOOSEFONTW, CF_EFFECTS, CF_FORCEFONTEXIST, CF_INITTOLOGFONTSTRUCT,
-    CF_SCREENFONTS,
+    ChooseFontW, CF_EFFECTS, CF_FORCEFONTEXIST, CF_INITTOLOGFONTSTRUCT, CF_SCREENFONTS, CHOOSEFONTW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, EnableWindow, RegisterHotKey, UnregisterHotKey, KEYEVENTF_KEYUP, KEYBD_EVENT_FLAGS, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_G, VK_L, VK_Q, VK_RETURN, VK_T,
+    keybd_event, EnableWindow, RegisterHotKey, UnregisterHotKey, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_G, VK_L, VK_Q,
+    VK_RETURN, VK_T,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-    NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    CommandLineToArgvW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const BUILD_ID: &str = "20261210.4";
+const BUILD_ID: &str = "20261210.5";
 const TRAY_TIP: &str = "ArkeQuickSwitch-快速跳转到Arke打开的文件夹";
 const REQUEST: &str = "{\"v\":1,\"cmd\":\"state\",\"selection\":false}";
 const ARKE_TAG: usize = 0x454B5241;
@@ -85,6 +85,57 @@ fn wide(s: &str) -> Vec<u16> {
 fn from_wide(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+/// Split a Windows command line into executable + arguments, honoring quotes.
+/// Returns None for an empty or unparsable command line.
+unsafe fn split_command_line(cmd: &str) -> Option<Vec<String>> {
+    let w = wide(cmd);
+    let mut argc = 0i32;
+    let argv = CommandLineToArgvW(PCWSTR(w.as_ptr()), &mut argc);
+    if argv.is_null() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for i in 0..argc.max(0) as usize {
+        let p = *argv.add(i);
+        if p.0.is_null() {
+            continue;
+        }
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        out.push(from_wide(std::slice::from_raw_parts(p.0, len)));
+    }
+    let _ = LocalFree(Some(HLOCAL(argv as *mut c_void)));
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Expand `{path}` in every argument; if the template has no placeholder,
+/// append the path as the final argument. No shell expansion is performed.
+unsafe fn expand_terminal_args(template: &str, path: &str) -> Option<Vec<String>> {
+    let mut args = split_command_line(template)?;
+    let mut replaced = false;
+    for arg in &mut args {
+        if arg.contains("{path}") {
+            *arg = arg.replace("{path}", path);
+            replaced = true;
+        }
+    }
+    if !replaced {
+        args.push(path.to_string());
+    }
+    if args.is_empty() {
+        None
+    } else {
+        Some(args)
+    }
 }
 
 fn app_dir() -> PathBuf {
@@ -183,7 +234,10 @@ impl Settings {
     fn save(&self) {
         let mut text = String::new();
         text.push_str("# Arke Quick Switch settings\r\n");
-        text.push_str(&format!("AutoPanel={}\r\n", if self.auto_panel { 1 } else { 0 }));
+        text.push_str(&format!(
+            "AutoPanel={}\r\n",
+            if self.auto_panel { 1 } else { 0 }
+        ));
         text.push_str(&format!("PanelWidth={}\r\n", self.panel_width));
         text.push_str(&format!("PanelHeight={}\r\n", self.panel_height));
         text.push_str(&format!("ArkeExe={}\r\n", self.arke_exe));
@@ -191,7 +245,10 @@ impl Settings {
         text.push_str(&format!("FontName={}\r\n", self.font_name));
         text.push_str(&format!("FontSize={}\r\n", self.font_size));
         text.push_str(&format!("FontWeight={}\r\n", self.font_weight));
-        text.push_str(&format!("FontItalic={}\r\n", if self.font_italic { 1 } else { 0 }));
+        text.push_str(&format!(
+            "FontItalic={}\r\n",
+            if self.font_italic { 1 } else { 0 }
+        ));
         let _ = fs::write(Settings::path(), text);
     }
 }
@@ -378,10 +435,7 @@ unsafe fn ask_copy_data() -> Option<String> {
         Some(&mut result),
     );
     if ok.0 == 0 {
-        log(&format!(
-            "WM_COPYDATA failed err={}",
-            GetLastError().0
-        ));
+        log(&format!("WM_COPYDATA failed err={}", GetLastError().0));
         return None;
     }
     let buf = REPLY_BUF.take()?;
@@ -483,12 +537,8 @@ unsafe fn is_file_dialog(hwnd: HWND) -> bool {
     if pid == GetCurrentProcessId() {
         return false;
     }
-    !find_child_by_class(hwnd, "DUIViewWndClassName")
-        .0
-        .is_null()
-        || !find_child_by_class(hwnd, "SHELLDLL_DefView")
-            .0
-            .is_null()
+    !find_child_by_class(hwnd, "DUIViewWndClassName").0.is_null()
+        || !find_child_by_class(hwnd, "SHELLDLL_DefView").0.is_null()
 }
 
 unsafe fn focused_edit(dialog: HWND) -> HWND {
@@ -850,13 +900,7 @@ unsafe fn layout(hwnd: HWND) {
 }
 
 unsafe fn update_path_label(st: &mut AppState) {
-    let sel = SendMessageW(
-        st.list,
-        LB_GETCURSEL,
-        Some(WPARAM(0)),
-        Some(LPARAM(0)),
-    )
-    .0;
+    let sel = SendMessageW(st.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
     let text = if sel >= 0 {
         st.entries
             .get(sel as usize)
@@ -869,7 +913,12 @@ unsafe fn update_path_label(st: &mut AppState) {
 }
 
 unsafe fn update_snapshot(st: &mut AppState, snap: Snapshot) {
-    let folders: Vec<Pane> = snap.panes.iter().filter(|p| p.is_folder()).cloned().collect();
+    let folders: Vec<Pane> = snap
+        .panes
+        .iter()
+        .filter(|p| p.is_folder())
+        .cloned()
+        .collect();
     let mut sig = String::new();
     sig.push_str(&format!("{}|", st.watched.0 as usize));
     for p in &folders {
@@ -881,14 +930,14 @@ unsafe fn update_snapshot(st: &mut AppState, snap: Snapshot) {
     }
     st.last_sig = sig;
     st.entries = folders;
-    log(&format!("update_snapshot folders={} list=0x{:X} watched=0x{:X}", st.entries.len(), st.list.0 as usize, st.watched.0 as usize));
+    log(&format!(
+        "update_snapshot folders={} list=0x{:X} watched=0x{:X}",
+        st.entries.len(),
+        st.list.0 as usize,
+        st.watched.0 as usize
+    ));
 
-    let _ = SendMessageW(
-        st.list,
-        LB_RESETCONTENT,
-        Some(WPARAM(0)),
-        Some(LPARAM(0)),
-    );
+    let _ = SendMessageW(st.list, LB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
     let mut active_idx: i32 = -1;
     for (i, p) in st.entries.iter().enumerate() {
         let w = wide(&p.display());
@@ -936,20 +985,18 @@ unsafe fn update_snapshot(st: &mut AppState, snap: Snapshot) {
         );
         set_text(
             st.status,
-            &format!("Arke: {} 个窗口 / {} 个文件夹", snap.windows, st.entries.len()),
+            &format!(
+                "Arke: {} 个窗口 / {} 个文件夹",
+                snap.windows,
+                st.entries.len()
+            ),
         );
     }
     update_path_label(st);
 }
 
 unsafe fn selected_pane(st: &AppState) -> Option<Pane> {
-    let sel = SendMessageW(
-        st.list,
-        LB_GETCURSEL,
-        Some(WPARAM(0)),
-        Some(LPARAM(0)),
-    )
-    .0;
+    let sel = SendMessageW(st.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
     if sel < 0 {
         return None;
     }
@@ -969,7 +1016,10 @@ unsafe fn hide_panel() {
 }
 
 unsafe fn position_and_show(panel: HWND, dialog: HWND, width: i32, height: i32) {
-    log(&format!("position_and_show panel=0x{:X} dialog=0x{:X}", panel.0 as usize, dialog.0 as usize));
+    log(&format!(
+        "position_and_show panel=0x{:X} dialog=0x{:X}",
+        panel.0 as usize, dialog.0 as usize
+    ));
     let mut r = RECT::default();
     if GetWindowRect(dialog, &mut r).is_err() {
         return;
@@ -1019,7 +1069,11 @@ unsafe fn position_and_show(panel: HWND, dialog: HWND, width: i32, height: i32) 
 
 unsafe fn show_panel_for_dialog(dialog: HWND) {
     let snap = get_state(false);
-    log(&format!("show_panel_for_dialog folders={} panel=0x{:X}", snap.panes.iter().filter(|p| p.is_folder()).count(), app().panel.0 as usize));
+    log(&format!(
+        "show_panel_for_dialog folders={} panel=0x{:X}",
+        snap.panes.iter().filter(|p| p.is_folder()).count(),
+        app().panel.0 as usize
+    ));
     let st = app();
     st.watched = dialog;
     update_snapshot(st, snap);
@@ -1035,8 +1089,16 @@ unsafe fn show_standalone() {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let wa = work_area(st.panel);
-    let w = clamp(st.settings.panel_width, 360, (wa.right - wa.left - 16).max(360));
-    let h = clamp(st.settings.panel_height, 180, (wa.bottom - wa.top - 16).max(180));
+    let w = clamp(
+        st.settings.panel_width,
+        360,
+        (wa.right - wa.left - 16).max(360),
+    );
+    let h = clamp(
+        st.settings.panel_height,
+        180,
+        (wa.bottom - wa.top - 16).max(180),
+    );
     let mut x = pt.x - w / 2;
     if x + w > wa.right {
         x = wa.right - w;
@@ -1090,10 +1152,39 @@ unsafe fn jump_to_pane(pane: &Pane) {
     let _ = SetForegroundWindow(dialog);
 }
 
+unsafe fn run_custom_terminal(template: &str, path: &str) -> bool {
+    match expand_terminal_args(template, path) {
+        Some(args) => {
+            let mut command = Command::new(&args[0]);
+            command.args(&args[1..]);
+            match command.spawn() {
+                Ok(_) => {
+                    log(&format!("terminal custom: {} path={}", args[0], path));
+                    true
+                }
+                Err(e) => {
+                    log(&format!("terminal custom failed: {} err={}", args[0], e));
+                    false
+                }
+            }
+        }
+        None => {
+            log("terminal custom failed: empty or invalid command line");
+            false
+        }
+    }
+}
+
 unsafe fn open_terminal(path: &str) {
     if path.is_empty() {
         return;
     }
+
+    let template = app().settings.terminal_command.trim().to_string();
+    if !template.is_empty() && run_custom_terminal(&template, path) {
+        return;
+    }
+
     match Command::new("wt.exe").arg("-d").arg(path).spawn() {
         Ok(_) => {
             log(&format!("terminal wt: {}", path));
@@ -1212,8 +1303,13 @@ unsafe fn register_hotkeys() {
     }
     let panel = app().panel;
     let mut ok = true;
-    if RegisterHotKey(Some(panel), HOTKEY_JUMP, MOD_CONTROL | MOD_NOREPEAT, VK_G.0 as u32)
-        .is_err()
+    if RegisterHotKey(
+        Some(panel),
+        HOTKEY_JUMP,
+        MOD_CONTROL | MOD_NOREPEAT,
+        VK_G.0 as u32,
+    )
+    .is_err()
     {
         ok = false;
         log("Ctrl+G unavailable");
@@ -1284,7 +1380,11 @@ unsafe fn activate_dialog(dialog: HWND) {
         return;
     }
     let snap = get_state(false);
-    log(&format!("activate_dialog snap_folders={} windows={}", snap.panes.iter().filter(|p| p.is_folder()).count(), snap.windows));
+    log(&format!(
+        "activate_dialog snap_folders={} windows={}",
+        snap.panes.iter().filter(|p| p.is_folder()).count(),
+        snap.windows
+    ));
     if snap.has_folders() {
         show_panel_for_dialog(dialog);
     } else {
@@ -1478,7 +1578,6 @@ unsafe fn delete_tray() {
     app().tray_added = false;
 }
 
-
 unsafe fn apply_font(st: &mut AppState) {
     let mut new_font = HFONT(null_mut());
     let mut owned = false;
@@ -1535,8 +1634,11 @@ unsafe fn apply_font(st: &mut AppState) {
     }
     log(&format!(
         "font applied name={} size={} weight={} italic={} owned={}",
-        st.settings.font_name, st.settings.font_size, st.settings.font_weight,
-        st.settings.font_italic, owned
+        st.settings.font_name,
+        st.settings.font_size,
+        st.settings.font_weight,
+        st.settings.font_italic,
+        owned
     ));
 }
 
@@ -1575,7 +1677,11 @@ unsafe fn choose_font() {
     cf.lpLogFont = &mut lf;
     cf.iPointSize = {
         let st = app();
-        if st.settings.font_size > 0 { st.settings.font_size * 10 } else { 90 }
+        if st.settings.font_size > 0 {
+            st.settings.font_size * 10
+        } else {
+            90
+        }
     };
     cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_EFFECTS | CF_FORCEFONTEXIST;
     cf.nSizeMin = 8;
@@ -1593,7 +1699,11 @@ unsafe fn choose_font() {
     }
 
     let face = from_wide(&lf.lfFaceName);
-    let size = if cf.iPointSize > 0 { cf.iPointSize / 10 } else { 9 };
+    let size = if cf.iPointSize > 0 {
+        cf.iPointSize / 10
+    } else {
+        9
+    };
     {
         let st = app();
         st.settings.font_name = face.clone();
@@ -1604,7 +1714,10 @@ unsafe fn choose_font() {
         apply_font(st);
         set_text(
             st.status,
-            &format!("字体: {} {}pt", st.settings.font_name, st.settings.font_size),
+            &format!(
+                "字体: {} {}pt",
+                st.settings.font_name, st.settings.font_size
+            ),
         );
     }
     log(&format!("font chosen {} {}pt", face, size));
@@ -1652,7 +1765,10 @@ unsafe fn show_tray_menu() {
     let _ = AppendMenuW(menu, MF_STRING, MENU_FONT, w!("界面字体..."));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_TERMINAL, w!("终端在此处"));
-    let about_text = wide(&format!("关于 / 版本 v{} (build {})", APP_VERSION, BUILD_ID));
+    let about_text = wide(&format!(
+        "关于 / 版本 v{} (build {})",
+        APP_VERSION, BUILD_ID
+    ));
     let _ = AppendMenuW(menu, MF_STRING, MENU_ABOUT, PCWSTR(about_text.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出"));
 
@@ -1871,12 +1987,20 @@ fn run_probe(args: &[String]) -> i32 {
         }
         let mut out = app_dir().join("arke-quickswitch-probe.txt");
         for i in 0..args.len() {
-            if args[i].eq_ignore_ascii_case("--probe") && i + 1 < args.len() && !args[i + 1].starts_with("--") {
+            if args[i].eq_ignore_ascii_case("--probe")
+                && i + 1 < args.len()
+                && !args[i + 1].starts_with("--")
+            {
                 out = PathBuf::from(&args[i + 1]);
             }
         }
         let _ = fs::write(&out, text);
-        log(&format!("probe windows={} panes={} folders={}", snap.windows, snap.panes.len(), folders));
+        log(&format!(
+            "probe windows={} panes={} folders={}",
+            snap.windows,
+            snap.panes.len(),
+            folders
+        ));
         if folders > 0 {
             0
         } else {
@@ -1902,15 +2026,20 @@ fn main() {
         std::process::exit(run_probe(&args));
     }
     if args.iter().any(|a| a.eq_ignore_ascii_case("--version")) {
-        let text = format!("ArkeQuickSwitch v{}
+        let text = format!(
+            "ArkeQuickSwitch v{}
 Build {}
-", APP_VERSION, BUILD_ID);
+",
+            APP_VERSION, BUILD_ID
+        );
         let _ = fs::write(app_dir().join("version.txt"), text);
         log(&format!("version={} build={}", APP_VERSION, BUILD_ID));
         return;
     }
     if args.iter().any(|a| a.eq_ignore_ascii_case("--about")) {
-        unsafe { show_about(); }
+        unsafe {
+            show_about();
+        }
         return;
     }
     if args
@@ -2014,7 +2143,10 @@ Build {}
             st.panel = panel;
             st.reply = reply;
         }
-        log(&format!("panel=0x{:X} reply=0x{:X}", panel.0 as usize, reply.0 as usize));
+        log(&format!(
+            "panel=0x{:X} reply=0x{:X}",
+            panel.0 as usize, reply.0 as usize
+        ));
 
         add_tray(panel);
 
@@ -2038,5 +2170,49 @@ Build {}
         }
 
         let _ = _mutex;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_command_line_honors_quotes() {
+        let args = unsafe { split_command_line(r#"wt.exe -d "C:\Program Files""#) }.unwrap();
+        assert_eq!(args, vec!["wt.exe", "-d", r"C:\Program Files"]);
+    }
+
+    #[test]
+    fn expand_terminal_args_replaces_placeholder() {
+        let args = unsafe { expand_terminal_args(r#"wt.exe -d "{path}""#, r"C:\A B") }.unwrap();
+        assert_eq!(args, vec!["wt.exe", "-d", r"C:\A B"]);
+    }
+
+    #[test]
+    fn expand_terminal_args_appends_path_without_placeholder() {
+        let args = unsafe { expand_terminal_args("powershell.exe -NoExit", r"C:\A B") }.unwrap();
+        assert_eq!(args.first().map(String::as_str), Some("powershell.exe"));
+        assert_eq!(args.last().map(String::as_str), Some(r"C:\A B"));
+    }
+
+    #[test]
+    fn custom_terminal_spawns_with_path() {
+        let out =
+            std::env::temp_dir().join(format!("arke_terminal_test_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&out);
+        let template = format!("cmd.exe /C \"echo {{path}} > {}\"", out.display());
+        assert!(unsafe { run_custom_terminal(&template, r"C:\ArkeTest") });
+
+        let mut content = String::new();
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(50));
+            if let Ok(s) = fs::read_to_string(&out) {
+                content = s;
+                break;
+            }
+        }
+        let _ = fs::remove_file(&out);
+        assert!(content.contains(r"C:\ArkeTest"), "content={content:?}");
     }
 }

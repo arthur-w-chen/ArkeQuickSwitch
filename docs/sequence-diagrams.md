@@ -1,7 +1,7 @@
 # ArkeQuickSwitch 时序图
 
-- 版本基线：`v0.2.0`，构建号 `20261210.4`
-- 代码：`src/main.rs`（60,326 B，SHA256 `a7004fe2…fdb9`）
+- 版本基线：`v0.2.1`，构建号 `20261210.5`
+- 代码：`src/main.rs`（62,763 B，SHA256 `938e158e…0185`）
 - 用途：按**实际代码路径**记录启动、文件对话框、`Ctrl+G`、面板刷新、字体选择、终端与退出时序；用于维护、审计和后续改动回归。
 - 说明：Mermaid 源可直接在 GitHub/VS Code/Cherry Studio 渲染；同目录 `diagrams/` 下有渲染后的 SVG。
 
@@ -262,11 +262,19 @@ sequenceDiagram
     alt 没有可用文件夹
         H->>P: 状态「没有可用的 Arke 文件夹」
     else 有路径
-        H->>X: wt.exe -d path
-        alt wt.exe 失败
-            H->>X: powershell.exe -NoExit -Command Set-Location -LiteralPath path
-            alt PowerShell 失败
-                H->>X: cmd.exe /K cd /d path
+        alt TerminalCommand 非空且拆分成功
+            H->>H: CommandLineToArgvW(template)
+            H->>H: 替换 {path}；无占位符则追加 path
+            H->>X: spawn(exe, args)
+            Note over H: 启动成功则返回，不再走内置回退
+        else 为空 / 拆分失败 / 启动失败
+            H->>H: 记录 terminal custom failed（如有）
+            H->>X: wt.exe -d path
+            alt wt.exe 失败
+                H->>X: powershell.exe -NoExit -Command Set-Location -LiteralPath path
+                alt PowerShell 失败
+                    H->>X: cmd.exe /K cd /d path
+                end
             end
         end
     end
@@ -276,7 +284,8 @@ sequenceDiagram
 
 - 面板路径优先使用当前选中项；列表无选中项时才回退到 Arke 活动文件夹。
 - 热键路径直接取 Arke 活动文件夹，不依赖面板选中项。
-- **实现与文档差异**：`settings.ini` 的 `TerminalCommand` 目前会被加载/保存，但 `open_terminal()` 实际固定按 `wt.exe → powershell.exe → cmd.exe` 回退，未读取该键；README/实现报告中的「可自定义 TerminalCommand」与当前代码不符。本图按实际代码绘制。
+- `TerminalCommand` 非空时：按 Windows 命令行规则拆分（支持引号），把 `{path}` 替换为文件夹；没有占位符时把路径追加为最后一个参数。第一项必须是可执行文件；不做 shell/环境变量展开。
+- 自定义命令启动失败或命令行为空/无法拆分时，回退内置的 `wt.exe → powershell.exe → cmd.exe`，并写日志。自定义进程启动成功但自身立即退出时，不自动回退。
 
 ## 8. 退出
 

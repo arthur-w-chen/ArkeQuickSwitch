@@ -6,16 +6,16 @@
 
 - 语言：Rust（windows-rs 0.62 + serde_json）
 - 形态：单 exe，无安装、无服务、无驱动、无需管理员权限
-- 版本：`0.2.0`（构建号 `20261210.4`）
+- 版本：`0.2.1`（构建号 `20261210.5`）
 - 许可：MIT
 
 ## 下载
 
-最新版：**ArkeQuickSwitch v0.2.0（Build 20261210.4）**
+最新版：**ArkeQuickSwitch v0.2.1（Build 20261210.5）**
 
-- [下载 ArkeQuickSwitch-v0.2.0.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.2.0/ArkeQuickSwitch-v0.2.0.exe)
+- [下载 ArkeQuickSwitch-v0.2.1.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.2.1/ArkeQuickSwitch-v0.2.1.exe)
 - 单文件，免安装；Windows 10/11 x64。
-- SHA256：`2b5c55462ac3a73b308ceece8c5a13882c16e2d6ec534961397ce6374636611b`
+- SHA256：`d71e5b7ad652bfdcf303b500b5336cb287bbab7ff7a8551f0e3f9af43360cd18`
 - 未签名；SmartScreen 可能提示，源码可自行审计/重建。
 - `settings.ini` 可选：需要改配置时，把 `settings.example.ini` 复制为 `settings.ini` 放在 exe 同目录。
 
@@ -25,7 +25,7 @@
 |---|---|
 | 跳到 Arke 当前文件夹 | 在标准打开/保存对话框前台按 `Ctrl+G`（活动标签 → 活动窗格；只有 `kind=folder` 才跳） |
 | 文件夹面板 | 标准对话框出现时自动显示在对话框下方/上方/右下；列出所有 Arke 窗口、标签、窗格的文件夹；单击/双击跳转；`Ctrl+Shift+G` 显示/隐藏 |
-| 终端在此处 | 面板选中文件夹后点“终端在此处”；或 `Ctrl+Alt+T` 在 Arke 当前文件夹打开 |
+| 终端在此处 | 面板选中文件夹后点“终端在此处”；或 `Ctrl+Alt+T` 在 Arke 当前文件夹打开；可用 `TerminalCommand` 自定义终端命令 |
 | 界面字体可选 | 面板按钮“字体”或托盘菜单“界面字体...”，打开系统字体对话框；选择后立即应用并持久化 |
 | 版本号 | 面板标题、托盘菜单“关于 / 版本”、`--about`、`--version`、启动日志均显示版本/构建号 |
 | 托盘 | 悬停提示 `ArkeQuickSwitch-快速跳转到Arke打开的文件夹`；右键菜单含显示面板、自动显示、终端、字体、关于、退出 |
@@ -82,7 +82,7 @@ AutoPanel=1        # 1=对话框出现时自动显示面板；0=只用热键/托
 PanelWidth=560
 PanelHeight=300
 ArkeExe=           # 留空自动查找：%ARKE_EXE% → ..\..\arke.exe → C:\tools\arke\arke.exe → PATH
-TerminalCommand=   # 预留；当前版本 open_terminal() 未读取，固定按 wt.exe → powershell.exe → cmd.exe 回退
+TerminalCommand=   # 可选：自定义终端命令；{path} 替换为文件夹，无占位符则追加路径；留空用内置回退
 FontName=          # 留空=系统默认 GUI 字体；选择字体后写入字体名
 FontSize=0         # 0=跟随系统默认；选择字体后写入磅值
 FontWeight=400     # 400=常规，700=粗体
@@ -91,6 +91,15 @@ FontItalic=0       # 1=斜体
 
 修改后重启工具生效；`AutoPanel` 也可在托盘菜单里切换，会写回本文件。字体也可在面板“字体”按钮或托盘“界面字体...”里选择，立即应用并保存。
 
+`TerminalCommand` 示例：
+
+```ini
+TerminalCommand=wt.exe -d "{path}"
+TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{path}'"
+```
+
+命令按 Windows 命令行规则拆分（支持引号），第一项须是**可执行文件**；不做 shell 展开、环境变量展开或 `start` 等 cmd 内建命令。`{path}` 会原样替换为文件夹路径；若模板中没有 `{path}`，文件夹会作为最后一个参数追加。自定义命令启动失败时回退内置的 `wt.exe → powershell.exe → cmd.exe`。
+
 ## 工作方式
 
 - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 监听前台窗口；判定 `#32770` + `DUIViewWndClassName`/`SHELLDLL_DefView`，排除自身窗口。
@@ -98,6 +107,7 @@ FontItalic=0       # 1=斜体
 - 跳转不使用跨进程 `IShellBrowser` 指针：先 `Ctrl+L` 聚焦对话框地址栏，`GetGUIThreadInfo` 取焦点 `Edit`，跨进程 `WM_SETTEXT` 写入路径，再 `Enter` 导航。
 - 面板是原生 Win32 窗口（LISTBOX/STATIC/BUTTON），`SW_SHOWNOACTIVATE + TOPMOST` 显示，不抢对话框焦点。
 - 字体：`ChooseFontW` + `CreateFontIndirectW` + `WM_SETFONT`；面板隐藏时临时显示 owner，关闭后恢复隐藏。
+- 终端：`TerminalCommand` 先按 `CommandLineToArgvW` 拆分并替换 `{path}`，直接 `CreateProcess` 启动；为空或启动失败时回退内置的 `wt → powershell → cmd` 链。
 
 ## 时序图
 
@@ -110,6 +120,7 @@ FontItalic=0       # 1=斜体
 - Windows 11 26300、Arke 0.12.2；标准“另存为”对话框端到端验证通过。
 - 面板自动出现、列表填充、`Ctrl+G` 与面板双击均切换地址栏、关闭对话框自动隐藏、托盘退出正常。
 - “终端在此处”成功启动 Windows Terminal；无 Terminal 时按代码回退 PowerShell/cmd。
+- `TerminalCommand` 自定义命令已按实际进程启动验证（`cmd.exe /C` 写入测试文件，路径参数正确）；模板引号拆分与 `{path}` 替换有单元测试覆盖。
 - 托盘悬停提示由 `szTip` 设置；右键“退出”结束进程。
 - 字体对话框在面板隐藏/可见时均可打开；选择后立即应用、写入 `settings.ini`，重启后加载。
 - 定制的 Defender 定点扫描未发现威胁；exe 未签名，源码可审计/重建。
@@ -120,7 +131,7 @@ FontItalic=0       # 1=斜体
 - 管理员权限运行的对话框/Arke 受 UIPI 限制，`WM_SETTEXT`/合成按键可能失败（日志会记录）。
 - 热键仅在标准文件对话框/面板前台时注册；没有对话框且面板隐藏时，`Ctrl+Shift+G` 不会触发，请用托盘菜单。
 - 面板尺寸固定；字体过大（如 20pt 以上）可能截断，建议 9–14pt。
-- `TerminalCommand` 配置项目前未接入，终端命令固定按 `wt.exe → powershell.exe → cmd.exe` 回退。
+- `TerminalCommand` 不做 shell 展开；第一项必须是可执行文件，`start` 等 cmd 内建命令不适用。自定义进程启动成功但自身立即失败时不会自动回退。
 - 未做多显示器/DPI 专项测试；未实现自动跳转（只在 `Ctrl+G`/双击时跳）。
 - 日志含本机路径；分享前请脱敏。
 
