@@ -146,5 +146,5 @@ TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{pat
 ## 许可与声明
 
 - 本项目为 MIT 许可，见 [LICENSE](LICENSE)。
-- Arke 为 AGPL-3.0 项目；本工具只通过其文档化 JSON 接口通信，不复制 Arke 代码，属独立工具，与 Arke 维护者无隶属关系。
-- Listary 是第三方软件；本工具不依赖、不修改 Listary。
+- [Arke](https://github.com/Koimsurai/Arke) 为 AGPL-3.0 项目；本工具只通过其文档化 JSON 接口通信，不复制 Arke 代码，属独立工具，与 Arke 维护者无隶属关系。
+- [Listary](https://www.listary.com/) 是第三方软件；本工具不依赖、不修改 Listary。
