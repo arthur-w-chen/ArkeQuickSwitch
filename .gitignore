@@ -1,0 +1,9 @@
+/target/
+/ArkeQuickSwitch.exe
+/bin/
+*.log
+*.log.old
+version.txt
+settings.ini
+.vscode/
+.idea/

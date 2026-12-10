@@ -1,0 +1,128 @@
+# ArkeQuickSwitch
+
+在 Windows 标准“打开/保存”对话框中按 `Ctrl+G`，直接跳到 [Arke](https://github.com/Koimsurai/Arke) 当前打开的文件夹；同时提供文件夹面板和“终端在此处”。
+
+独立工具，不依赖 Listary；通过 Arke integration API v1 读取状态，不注入 Arke 或文件对话框进程。
+
+- 语言：Rust（windows-rs 0.62 + serde_json）
+- 形态：单 exe，无安装、无服务、无驱动、无需管理员权限
+- 版本：`0.2.0`（构建号 `20261210.4`）
+- 许可：MIT
+
+## 功能
+
+| 功能 | 操作 |
+|---|---|
+| 跳到 Arke 当前文件夹 | 在标准打开/保存对话框前台按 `Ctrl+G`（活动标签 → 活动窗格；只有 `kind=folder` 才跳） |
+| 文件夹面板 | 标准对话框出现时自动显示在对话框下方/上方/右下；列出所有 Arke 窗口、标签、窗格的文件夹；单击/双击跳转；`Ctrl+Shift+G` 显示/隐藏 |
+| 终端在此处 | 面板选中文件夹后点“终端在此处”；或 `Ctrl+Alt+T` 在 Arke 当前文件夹打开 |
+| 界面字体可选 | 面板按钮“字体”或托盘菜单“界面字体...”，打开系统字体对话框；选择后立即应用并持久化 |
+| 版本号 | 面板标题、托盘菜单“关于 / 版本”、`--about`、`--version`、启动日志均显示版本/构建号 |
+| 托盘 | 悬停提示 `ArkeQuickSwitch-快速跳转到Arke打开的文件夹`；右键菜单含显示面板、自动显示、终端、字体、关于、退出 |
+| 退出 | 托盘菜单“退出”，或 `Ctrl+Alt+Q`（对话框/面板前台时） |
+
+面板按钮：`跳转`、`终端在此处`、`字体`、`刷新`、`关闭`。列表中的 `*` 表示 Arke 当前活动窗格。
+
+> 热键只在标准文件对话框或面板前台时注册，离开即注销，避免全局吞掉 `Ctrl+G` 等组合键。没有对话框且面板隐藏时，请从托盘菜单打开面板。
+
+## 运行要求
+
+- Windows 10/11 x64
+- Arke 0.8+ 正在运行（通过官方 `WM_COPYDATA` / `arke.exe --api -` 读取 `state`）
+- 目标对话框是**标准 Windows 打开/保存对话框**（顶层类 `#32770`，含 `DUIViewWndClassName` 或 `SHELLDLL_DefView`）
+- 非管理员权限即可；若 Arke 以管理员运行，读取可能受 UIPI 限制
+- Windows Terminal 可选（没有时回退 PowerShell/cmd）
+
+## 构建
+
+需要 Rust 工具链（MSVC target）：
+
+```powershell
+git clone https://github.com/arthur-w-chen/ArkeQuickSwitch.git
+cd ArkeQuickSwitch
+cargo build --release
+Copy-Item .\target\release\arke-quick-switch.exe .\ArkeQuickSwitch.exe
+Copy-Item .\settings.example.ini .\settings.ini
+```
+
+或使用：
+
+```powershell
+.\build.ps1
+```
+
+`Cargo.lock` 已锁定依赖；首次构建需要联网下载 crates，之后可加 `--offline` 复用缓存。
+
+## 使用
+
+1. 启动 `ArkeQuickSwitch.exe`，只显示托盘图标，不弹主窗口。
+2. 打开任意标准“打开/保存”对话框，面板会自动出现；按 `Ctrl+G` 直接跳到 Arke 当前文件夹。
+3. 在面板中双击某个文件夹，或选中后点“跳转”。
+4. 点“终端在此处”或按 `Ctrl+Alt+T`，在该文件夹打开终端。
+5. 退出：托盘图标右键 → 退出，或 `Ctrl+Alt+Q`。
+
+未实现开机自启，不写注册表/启动项。需要自启时，自行把 exe 快捷方式放入启动文件夹。
+
+## 配置
+
+复制 `settings.example.ini` 为 `settings.ini`（与 exe 同目录），按需修改：
+
+```ini
+AutoPanel=1        # 1=对话框出现时自动显示面板；0=只用热键/托盘手动显示
+PanelWidth=560
+PanelHeight=300
+ArkeExe=           # 留空自动查找：%ARKE_EXE% → ..\..\arke.exe → C:\tools\arke\arke.exe → PATH
+TerminalCommand=   # 预留；当前版本 open_terminal() 未读取，固定按 wt.exe → powershell.exe → cmd.exe 回退
+FontName=          # 留空=系统默认 GUI 字体；选择字体后写入字体名
+FontSize=0         # 0=跟随系统默认；选择字体后写入磅值
+FontWeight=400     # 400=常规，700=粗体
+FontItalic=0       # 1=斜体
+```
+
+修改后重启工具生效；`AutoPanel` 也可在托盘菜单里切换，会写回本文件。字体也可在面板“字体”按钮或托盘“界面字体...”里选择，立即应用并保存。
+
+## 工作方式
+
+- `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 监听前台窗口；判定 `#32770` + `DUIViewWndClassName`/`SHELLDLL_DefView`，排除自身窗口。
+- 通过 `WM_COPYDATA`（`dwData=0x454B5241`）向 `ArkeWindow` 请求 `state`，消息专用 `ArkeQSReply` 窗口接收 JSON；失败时回退 `arke.exe --api -`。
+- 跳转不使用跨进程 `IShellBrowser` 指针：先 `Ctrl+L` 聚焦对话框地址栏，`GetGUIThreadInfo` 取焦点 `Edit`，跨进程 `WM_SETTEXT` 写入路径，再 `Enter` 导航。
+- 面板是原生 Win32 窗口（LISTBOX/STATIC/BUTTON），`SW_SHOWNOACTIVATE + TOPMOST` 显示，不抢对话框焦点。
+- 字体：`ChooseFontW` + `CreateFontIndirectW` + `WM_SETFONT`；面板隐藏时临时显示 owner，关闭后恢复隐藏。
+
+## 时序图
+
+- [时序图源（Mermaid，7 图）](docs/sequence-diagrams.md)
+- [带 SVG 的预览版](docs/sequence-diagrams-preview.md)
+- `docs/diagrams/`：启动、文件对话框→面板、`Ctrl+G`、面板刷新/隐藏、字体、终端、退出
+
+## 已验证
+
+- Windows 11 26300、Arke 0.12.2；标准“另存为”对话框端到端验证通过。
+- 面板自动出现、列表填充、`Ctrl+G` 与面板双击均切换地址栏、关闭对话框自动隐藏、托盘退出正常。
+- “终端在此处”成功启动 Windows Terminal；无 Terminal 时按代码回退 PowerShell/cmd。
+- 托盘悬停提示由 `szTip` 设置；右键“退出”结束进程。
+- 字体对话框在面板隐藏/可见时均可打开；选择后立即应用、写入 `settings.ini`，重启后加载。
+- 定制的 Defender 定点扫描未发现威胁；exe 未签名，源码可审计/重建。
+
+## 限制
+
+- 只支持标准 Windows 打开/保存对话框；WPS、WinRAR、Bandizip 等自定义对话框不在范围。
+- 管理员权限运行的对话框/Arke 受 UIPI 限制，`WM_SETTEXT`/合成按键可能失败（日志会记录）。
+- 热键仅在标准文件对话框/面板前台时注册；没有对话框且面板隐藏时，`Ctrl+Shift+G` 不会触发，请用托盘菜单。
+- 面板尺寸固定；字体过大（如 20pt 以上）可能截断，建议 9–14pt。
+- `TerminalCommand` 配置项目前未接入，终端命令固定按 `wt.exe → powershell.exe → cmd.exe` 回退。
+- 未做多显示器/DPI 专项测试；未实现自动跳转（只在 `Ctrl+G`/双击时跳）。
+- 日志含本机路径；分享前请脱敏。
+
+## 安全
+
+- 不联网、不加载 DLL、不注入/hook 其他进程、不修改 Arke/Listary 配置或文件。
+- 只读 Arke 官方 `state`（`WM_COPYDATA` / `arke.exe --api -`），请求带 `"selection":false`。
+- 只对前台标准文件对话框发 `Ctrl+L`/`WM_SETTEXT`/`Enter`，不触碰其他窗口。
+- 运行时写操作仅限自身目录的 `settings.ini`、`arke-quickswitch.log`。
+
+## 许可与声明
+
+- 本项目为 MIT 许可，见 [LICENSE](LICENSE)。
+- Arke 为 AGPL-3.0 项目；本工具只通过其文档化 JSON 接口通信，不复制 Arke 代码，属独立工具，与 Arke 维护者无隶属关系。
+- Listary 是第三方软件；本工具不依赖、不修改 Listary。
