@@ -1,7 +1,7 @@
 # ArkeQuickSwitch 时序图
 
-- 版本基线：`v0.2.1`，构建号 `20261210.5`
-- 代码：`src/main.rs`（62,763 B，SHA256 `938e158e…0185`）
+- 版本基线：`v0.2.2`，构建号 `20261220.1`
+- 代码：`src/main.rs`（72,919 B，SHA256 `7c1e4713…0448`）
 - 用途：按**实际代码路径**记录启动、文件对话框、`Ctrl+G`、面板刷新、字体选择、终端与退出时序；用于维护、审计和后续改动回归。
 - 说明：Mermaid 源可直接在 GitHub/VS Code/Cherry Studio 渲染；同目录 `diagrams/` 下有渲染后的 SVG。
 
@@ -9,14 +9,14 @@
 
 | 参与者 | 说明 | 代码锚点 |
 |---|---|---|
-| `ArkeQuickSwitch` | 本工具主进程/消息循环 | `src/main.rs:1899` `main()` |
-| `ArkeQSPanel` | 原生 Win32 面板（LISTBOX/STATIC/BUTTON） | `src/main.rs:1968` 创建；`panel_wndproc` |
-| `ArkeQSReply` | `HWND_MESSAGE` 回复窗，接收 Arke 的 `WM_COPYDATA` 回复 | `src/main.rs:1994` 创建；`ask_copy_data` `src/main.rs:355` |
+| `ArkeQuickSwitch` | 本工具主进程/消息循环 | `src/main.rs:2297` `main()` |
+| `ArkeQSPanel` | 原生 Win32 面板（LISTBOX/STATIC/BUTTON） | `src/main.rs:2371` 创建；`panel_wndproc` |
+| `ArkeQSReply` | `HWND_MESSAGE` 回复窗，接收 Arke 的 `WM_COPYDATA` 回复 | `src/main.rs:2397` 创建；`ask_copy_data` `src/main.rs:455` |
 | `Arke` | Arke 主程序（`ArkeWindow`，integration API v1） | `WM_COPYDATA` / `arke.exe --api -` |
-| 文件对话框 | 标准 Windows 打开/保存对话框（`#32770`） | `is_file_dialog` `src/main.rs:474` |
-| WinEvent | `EVENT_SYSTEM_FOREGROUND` 前台切换事件 | `on_foreground` `src/main.rs:1389` |
-| 托盘 | `Shell_NotifyIconW` 图标与右键菜单 | `add_tray` / `on_tray` |
-| `settings.ini` | 同目录配置（含字体键） | `Settings::load/save` `src/main.rs:152/183` |
+| 文件对话框 | 标准 Windows 打开/保存对话框（`#32770`） | `is_file_dialog` `src/main.rs:637` |
+| WinEvent | `EVENT_SYSTEM_FOREGROUND` 前台切换事件 | `on_foreground` `src/main.rs:1614` |
+| 托盘 | `Shell_NotifyIconW` 图标、右键菜单与状态指示（v0.2.2） | `add_tray` `:1769` / `apply_tray` `:1761` / `make_indicator_icon` `:1685` / `update_tray_status` `:1806` / `on_tray` `:2087` |
+| `settings.ini` | 同目录配置（含字体键） | `Settings::load/save` `src/main.rs:214/245` |
 
 ## 2. 启动与初始化
 
@@ -40,8 +40,11 @@ sequenceDiagram
         H->>P: CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
         P->>P: WM_CREATE → 创建 LISTBOX/STATIC/BUTTON
         H->>R: CreateWindowExW(HWND_MESSAGE)
+        H->>H: ensure_tray_icons(): 生成绿色/红色方形图标（CreateDIBSection + CreateIconIndirect）
+        H->>H: poll_arke_state(): WM_COPYDATA，无 ArkeWindow 时确认 arke.exe 进程后走 CLI
         H->>T: Shell_NotifyIconW(NIM_ADD) + NIM_SETVERSION(4)
-        Note over T: 悬停提示 ArkeQuickSwitch-快速跳转到Arke打开的文件夹
+        H->>T: NIM_MODIFY(NIF_ICON | NIF_TIP | NIF_SHOWTIP) 重发图标与提示
+        Note over T: 方形状态图标（绿=已识别 / 红=无法识别）；悬停提示含 Arke 状态
         H->>W: SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)
         H->>P: SetTimer(600 ms)
         H->>H: GetMessageW / DispatchMessageW 消息循环
@@ -53,6 +56,7 @@ sequenceDiagram
 - 单实例互斥体在进程生命周期内持有；第二个实例只弹提示，不创建面板。
 - 面板创建后由 `WM_CREATE` 创建子控件；`ArkeQSReply` 是消息专用窗口，不显示。
 - 启动时不主动显示面板，只创建托盘图标、WinEvent 钩子和 600 ms 定时器。
+- v0.2.2：`NOTIFYICON_VERSION_4` 下不补发 `NIF_SHOWTIP` 时标准悬停提示不显示，因此 `NIM_SETVERSION` 后再发一次 `NIM_MODIFY`。
 
 ## 3. 文件对话框出现 → 自动显示面板
 
@@ -162,6 +166,9 @@ sequenceDiagram
 
     loop 每 600 ms
         P->>H: WM_TIMER
+        opt 每 5 个 tick（约 3 s）
+            H->>H: refresh_tray_status(): poll_arke_state() → update_tray_status()，变化时 NIM_MODIFY 切换图标/提示
+        end
         opt pending #32770
             H->>H: activate_dialog(pending)，最多重试 6 个 tick
         end
@@ -190,6 +197,7 @@ sequenceDiagram
 - 面板可见时，每约 1.8 s 刷新 Arke 列表；文件对话框在前台时禁用 CLI 回退（`allow=false`）。
 - 对话框移动/缩放会重新计算面板位置；对话框关闭或前台切走会 `clear_dialog`，注销热键并隐藏面板。
 - 600 ms 定时器同时负责 `pending` 对话框的重试识别，避免某些对话框前台事件早于窗口初始化。
+- v0.2.2：定时器每 5 tick（约 3 s）刷新托盘状态图标；判定条件为 JSON 可解析、`windows` 为数组、无 `error` 字段。
 
 ## 6. 界面字体选择（v0.2.0）
 
@@ -309,7 +317,7 @@ sequenceDiagram
     H->>H: UnregisterHotKey × 4
     H->>H: UnhookWinEvent
     H->>H: DeleteObject(owned font)
-    H->>T: Shell_NotifyIconW(NIM_DELETE)
+    H->>T: Shell_NotifyIconW(NIM_DELETE) + DestroyIcon × 3
     H->>P: DestroyWindow(panel)
     H->>H: PostQuitMessage(0)
     Note over H: 进程退出，settings.ini 保留
@@ -330,6 +338,8 @@ sequenceDiagram
 | 跳转不用跨进程 COM 指针 | 跨进程 `IShellBrowser` 不能直接使用 | `jump_dialog` |
 | 字体对话框 owner 必须先可见 | 隐藏 owner 会导致 `ChooseFontW` 失败 | `choose_font` |
 | 退出前先注销热键/钩子/托盘 | 避免残留全局热键与托盘图标 | `exit_app` |
+| 托盘 v4 下补发 `NIM_MODIFY` + `NIF_SHOWTIP` | 否则标准悬停提示不显示 | `add_tray` / `apply_tray` |
+| 托盘轮询先确认 `arke.exe` 进程存在 | 避免 Arke 未运行时每 3 s 拉起 CLI 进程 | `poll_arke_state` / `arke_process_running` |
 
 ## 10. 渲染
 

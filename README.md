@@ -6,16 +6,16 @@
 
 - 语言：Rust（windows-rs 0.62 + serde_json）
 - 形态：单 exe，无安装、无服务、无驱动、无需管理员权限
-- 版本：`0.2.1`（构建号 `20261210.5`）
+- 版本：`0.2.2`（构建号 `20261220.1`）
 - 许可：MIT
 
 ## 下载
 
-最新版：**ArkeQuickSwitch v0.2.1（Build 20261210.5）**
+最新版：**ArkeQuickSwitch v0.2.2（Build 20261220.1）**
 
-- [下载 ArkeQuickSwitch-v0.2.1.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.2.1/ArkeQuickSwitch-v0.2.1.exe)
+- [下载 ArkeQuickSwitch-v0.2.2.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.2.2/ArkeQuickSwitch-v0.2.2.exe)
 - 单文件，免安装；Windows 10/11 x64。
-- SHA256：`d71e5b7ad652bfdcf303b500b5336cb287bbab7ff7a8551f0e3f9af43360cd18`
+- SHA256：`7a7ce1c6e08e0a405a95f1b4f5d17f6827c99e9c9f399439d17bb9d009626948`
 - 未签名；SmartScreen 可能提示，源码可自行审计/重建。
 - `settings.ini` 可选：需要改配置时，把 `settings.example.ini` 复制为 `settings.ini` 放在 exe 同目录。
 
@@ -28,7 +28,7 @@
 | 终端在此处 | 面板选中文件夹后点“终端在此处”；或 `Ctrl+Alt+T` 在 Arke 当前文件夹打开；可用 `TerminalCommand` 自定义终端命令 |
 | 界面字体可选 | 面板按钮“字体”或托盘菜单“界面字体...”，打开系统字体对话框；选择后立即应用并持久化 |
 | 版本号 | 面板标题、托盘菜单“关于 / 版本”、`--about`、`--version`、启动日志均显示版本/构建号 |
-| 托盘 | 悬停提示 `ArkeQuickSwitch-快速跳转到Arke打开的文件夹`；右键菜单含显示面板、自动显示、终端、字体、关于、退出 |
+| 托盘 | 方形状态图标：绿色 = 能识别 Arke 状态，红色 = 无法识别（约 3 秒检测一次）；悬停提示 `ArkeQuickSwitch-快速跳转到Arke打开的文件夹` 及 `Arke 状态: 已识别/无法识别`；右键菜单含显示面板、自动显示、终端、字体、关于、退出 |
 | 退出 | 托盘菜单“退出”，或 `Ctrl+Alt+Q`（对话框/面板前台时） |
 
 面板按钮：`跳转`、`终端在此处`、`字体`、`刷新`、`关闭`。列表中的 `*` 表示 Arke 当前活动窗格。
@@ -105,6 +105,8 @@ TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{pat
 
 - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 监听前台窗口；判定 `#32770` + `DUIViewWndClassName`/`SHELLDLL_DefView`，排除自身窗口。
 - 通过 `WM_COPYDATA`（`dwData=0x454B5241`）向 `ArkeWindow` 请求 `state`，消息专用 `ArkeQSReply` 窗口接收 JSON；失败时回退 `arke.exe --api -`。
+- 托盘：`NIM_ADD` 后设 `NOTIFYICON_VERSION_4`，再以 `NIM_MODIFY` 携带 `NIF_ICON | NIF_TIP | NIF_SHOWTIP` 重发图标与提示（v4 下需 `NIF_SHOWTIP` 才显示标准悬停提示）。图标由 `CreateDIBSection`（32 bpp 带 alpha）+ `CreateIconIndirect` 生成方形色块（绿 `#22C55E` / 红 `#DC2626`）。
+- 托盘状态：定时器每 5 tick（约 3 秒）检测一次。优先 `ArkeWindow` + `WM_COPYDATA`；无 `ArkeWindow` 时先确认存在 `arke.exe` 进程，再调用 `arke.exe --api -`。收到可解析 JSON 且 `windows` 为数组、无 `error` 字段判为“已识别”。
 - 跳转不使用跨进程 `IShellBrowser` 指针：先 `Ctrl+L` 聚焦对话框地址栏，`GetGUIThreadInfo` 取焦点 `Edit`，跨进程 `WM_SETTEXT` 写入路径，再 `Enter` 导航。
 - 面板是原生 Win32 窗口（LISTBOX/STATIC/BUTTON），`SW_SHOWNOACTIVATE + TOPMOST` 显示，不抢对话框焦点。
 - 字体：`ChooseFontW` + `CreateFontIndirectW` + `WM_SETFONT`；面板隐藏时临时显示 owner，关闭后恢复隐藏。
@@ -122,7 +124,8 @@ TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{pat
 - 面板自动出现、列表填充、`Ctrl+G` 与面板双击均切换地址栏、关闭对话框自动隐藏、托盘退出正常。
 - “终端在此处”成功启动 Windows Terminal；无 Terminal 时按代码回退 PowerShell/cmd。
 - `TerminalCommand` 自定义命令已按实际进程启动验证（`cmd.exe /C` 写入测试文件，路径参数正确）；模板引号拆分与 `{path}` 替换有单元测试覆盖。
-- 托盘悬停提示由 `szTip` 设置；右键“退出”结束进程。
+- 托盘悬停提示：`NIM_MODIFY` + `NIF_SHOWTIP` 补发提示，并显示 Arke 状态；右键“退出”结束进程。
+- 托盘状态指示：Arke 运行中（0 窗口时 CLI 返回 `{"v":1,"windows":[]}`）启动日志为 `status=green`；状态判定、提示长度与图标创建有单元测试（`cargo test --release --offline` 7 passed）。
 - 字体对话框在面板隐藏/可见时均可打开；选择后立即应用、写入 `settings.ini`，重启后加载。
 - 定制的 Defender 定点扫描未发现威胁；exe 未签名，源码可审计/重建。
 

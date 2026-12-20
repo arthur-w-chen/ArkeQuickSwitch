@@ -13,20 +13,24 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HLOCAL, HWND, LPARAM,
-    LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HLOCAL, HWND,
+    LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetObjectW, GetStockObject,
-    MonitorFromWindow, DEFAULT_GUI_FONT, FONT_CHARSET, HBRUSH, HFONT, HGDIOBJ, LOGFONTW,
+    CreateBitmap, CreateDIBSection, CreateFontIndirectW, DeleteObject, GetMonitorInfoW,
+    GetObjectW, GetStockObject, MonitorFromWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DEFAULT_GUI_FONT, DIB_RGB_COLORS, FONT_CHARSET, HBRUSH, HFONT, HGDIOBJ, LOGFONTW,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseFontW, CF_EFFECTS, CF_FORCEFONTEXIST, CF_INITTOLOGFONTSTRUCT, CF_SCREENFONTS, CHOOSEFONTW,
@@ -37,14 +41,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_T,
 };
 use windows::Win32::UI::Shell::{
-    CommandLineToArgvW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    CommandLineToArgvW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const BUILD_ID: &str = "20261210.5";
+const BUILD_ID: &str = "20261220.1";
 const TRAY_TIP: &str = "ArkeQuickSwitch-快速跳转到Arke打开的文件夹";
+/// Timer tick (600 ms) cadence for re-checking Arke for the tray status icon.
+const TRAY_POLL_TICKS: u32 = 5;
+// Indicator colours, RGB.
+const ICON_GREEN_FILL: [u8; 3] = [34, 197, 94];
+const ICON_GREEN_EDGE: [u8; 3] = [21, 128, 61];
+const ICON_RED_FILL: [u8; 3] = [220, 38, 38];
+const ICON_RED_EDGE: [u8; 3] = [153, 27, 27];
 const REQUEST: &str = "{\"v\":1,\"cmd\":\"state\",\"selection\":false}";
 const ARKE_TAG: usize = 0x454B5241;
 
@@ -409,8 +420,7 @@ fn find_arke_exe(settings: &Settings) -> Option<String> {
     None
 }
 
-unsafe fn ask_copy_data() -> Option<String> {
-    let arke = FindWindowW(w!("ArkeWindow"), PCWSTR::null()).ok()?;
+unsafe fn ask_copy_data_hwnd(arke: HWND) -> Option<String> {
     if arke.0.is_null() {
         return None;
     }
@@ -440,6 +450,11 @@ unsafe fn ask_copy_data() -> Option<String> {
     }
     let buf = REPLY_BUF.take()?;
     String::from_utf8(buf).ok()
+}
+
+unsafe fn ask_copy_data() -> Option<String> {
+    let arke = FindWindowW(w!("ArkeWindow"), PCWSTR::null()).ok()?;
+    ask_copy_data_hwnd(arke)
 }
 
 fn ask_cli(settings: &Settings) -> Option<String> {
@@ -480,6 +495,100 @@ unsafe fn get_state(allow_cli: bool) -> Snapshot {
     match json {
         Some(j) => parse_state(&j),
         None => Snapshot::default(),
+    }
+}
+
+/// A state reply counts as recognized only when it is a JSON object with a
+/// `windows` array and no `error` field.
+fn is_recognized_state(json: &str) -> bool {
+    match serde_json::from_str::<Value>(json) {
+        Ok(v) => {
+            v.get("error").is_none()
+                && v.get("windows").map(|w| w.is_array()).unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+struct ArkeProcCtx {
+    found: bool,
+}
+
+unsafe extern "system" fn enum_arke_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut ArkeProcCtx);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 && pid != GetCurrentProcessId() {
+        if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                proc,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            {
+                let name = from_wide(&buf[..len as usize]);
+                let is_arke = Path::new(&name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("arke.exe"))
+                    .unwrap_or(false);
+                if is_arke {
+                    ctx.found = true;
+                }
+            }
+            let _ = CloseHandle(proc);
+        }
+    }
+    if ctx.found {
+        BOOL(0)
+    } else {
+        BOOL(1)
+    }
+}
+
+/// True when any top-level window belongs to an `arke.exe` process. Arke keeps
+/// hidden top-level windows while running, so this also detects a minimized or
+/// empty Arke whose `ArkeWindow` is not exposed.
+unsafe fn arke_process_running() -> bool {
+    let mut ctx = ArkeProcCtx { found: false };
+    let _ = EnumWindows(
+        Some(enum_arke_proc),
+        LPARAM(&mut ctx as *mut _ as isize),
+    );
+    ctx.found
+}
+
+/// Tray polling: prefer `WM_COPYDATA`; fall back to `arke.exe --api -` only
+/// when Arke is actually running, so a closed Arke never causes periodic
+/// process spawns.
+unsafe fn poll_arke_state() -> bool {
+    let arke = match FindWindowW(w!("ArkeWindow"), PCWSTR::null()) {
+        Ok(h) if !h.0.is_null() => Some(h),
+        _ => None,
+    };
+    let json = match arke {
+        Some(h) => match ask_copy_data_hwnd(h) {
+            Some(j) => Some(j),
+            None => {
+                let settings = app().settings.clone();
+                ask_cli(&settings)
+            }
+        },
+        None => {
+            if !arke_process_running() {
+                return false;
+            }
+            let settings = app().settings.clone();
+            ask_cli(&settings)
+        }
+    };
+    match json {
+        Some(j) => is_recognized_state(&j),
+        None => false,
     }
 }
 
@@ -655,6 +764,11 @@ struct AppState {
     hotkeys: bool,
     auto_panel: bool,
     tray_added: bool,
+    tray_icon: HICON,
+    icon_green: HICON,
+    icon_red: HICON,
+    arke_ok: Option<bool>,
+    tray_tick: u32,
     entries: Vec<Pane>,
     last_sig: String,
     last_rect: RECT,
@@ -686,6 +800,11 @@ impl AppState {
             hotkeys: false,
             auto_panel: auto,
             tray_added: false,
+            tray_icon: HICON(null_mut()),
+            icon_green: HICON(null_mut()),
+            icon_red: HICON(null_mut()),
+            arke_ok: None,
+            tray_tick: 0,
             entries: Vec::new(),
             last_sig: String::new(),
             last_rect: RECT::default(),
@@ -1436,6 +1555,12 @@ unsafe fn on_command(wparam: usize) {
 }
 
 unsafe fn on_timer() {
+    app().tray_tick += 1;
+    if app().tray_tick >= TRAY_POLL_TICKS {
+        app().tray_tick = 0;
+        refresh_tray_status();
+    }
+
     let pending = app().pending;
     if !pending.0.is_null() {
         app().pending_ticks += 1;
@@ -1540,8 +1665,119 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+fn tray_tip_text(ok: bool) -> String {
+    format!(
+        "{}\nArke 状态: {}",
+        TRAY_TIP,
+        if ok { "已识别" } else { "无法识别" }
+    )
+}
+
+unsafe fn fill_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
+    let w = wide(text);
+    for (i, c) in w.iter().take(127).enumerate() {
+        nid.szTip[i] = *c;
+    }
+}
+
+/// Build a square tray icon with a 32 bpp alpha bitmap: transparent margin,
+/// 1-2 px darker edge, solid fill.
+unsafe fn make_indicator_icon(size: i32, fill: [u8; 3], edge: [u8; 3]) -> HICON {
+    let s = size.max(8);
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = s;
+    bmi.bmiHeader.biHeight = -s; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut c_void = null_mut();
+    let color = match CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(b) => b,
+        Err(_) => return HICON(null_mut()),
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        return HICON(null_mut());
+    }
+    let margin = if s >= 24 { 2 } else { 1 };
+    let border = if s >= 24 { 2 } else { 1 };
+    let px = bits as *mut u8;
+    for y in 0..s {
+        for x in 0..s {
+            if x < margin || x >= s - margin || y < margin || y >= s - margin {
+                continue; // stays transparent (alpha 0)
+            }
+            let on_edge = x < margin + border
+                || x >= s - margin - border
+                || y < margin + border
+                || y >= s - margin - border;
+            let c = if on_edge { edge } else { fill };
+            let off = ((y * s + x) * 4) as usize;
+            *px.add(off) = c[2]; // B
+            *px.add(off + 1) = c[1]; // G
+            *px.add(off + 2) = c[0]; // R
+            *px.add(off + 3) = 255; // A
+        }
+    }
+    let mask_stride = ((s as usize + 15) / 16) * 2;
+    let mask_bits = vec![0u8; mask_stride * s as usize];
+    let mask = CreateBitmap(s, s, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let icon = CreateIconIndirect(&info).unwrap_or(HICON(null_mut()));
+    if !mask.0.is_null() {
+        let _ = DeleteObject(HGDIOBJ(mask.0));
+    }
+    let _ = DeleteObject(HGDIOBJ(color.0));
+    icon
+}
+
+unsafe fn ensure_tray_icons() {
+    let st = app();
+    if !st.icon_green.0.is_null() && !st.icon_red.0.is_null() {
+        return;
+    }
+    let size = GetSystemMetrics(SM_CXSMICON).max(16);
+    if st.icon_green.0.is_null() {
+        st.icon_green = make_indicator_icon(size, ICON_GREEN_FILL, ICON_GREEN_EDGE);
+    }
+    if st.icon_red.0.is_null() {
+        st.icon_red = make_indicator_icon(size, ICON_RED_FILL, ICON_RED_EDGE);
+    }
+    log(&format!(
+        "tray icons created size={} green=0x{:X} red=0x{:X}",
+        size, st.icon_green.0 as usize, st.icon_red.0 as usize
+    ));
+}
+
+/// NIM_MODIFY carrying the icon, tip and NIF_SHOWTIP. With NOTIFYICON_VERSION_4
+/// the shell does not show the standard hover tooltip until NIF_SHOWTIP is sent.
+unsafe fn apply_tray(nid: &mut NOTIFYICONDATAW, icon: HICON, tip: &str) {
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    nid.hIcon = icon;
+    nid.szTip = [0; 128];
+    fill_tip(nid, tip);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, nid);
+}
+
 unsafe fn add_tray(hwnd: HWND) {
-    let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+    ensure_tray_icons();
+    let ok = poll_arke_state();
+    let icon = if ok {
+        app().icon_green
+    } else {
+        app().icon_red
+    };
+    app().arke_ok = Some(ok);
+    app().tray_icon = icon;
+    let tip_text = tray_tip_text(ok);
+
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -1549,33 +1785,71 @@ unsafe fn add_tray(hwnd: HWND) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = icon;
-    let tip = wide(TRAY_TIP);
-    for (i, c) in tip.iter().take(127).enumerate() {
-        nid.szTip[i] = *c;
-    }
-    log(&format!("tray tip: {}", TRAY_TIP));
-    let ok = Shell_NotifyIconW(NIM_ADD, &nid);
-    if ok.as_bool() {
+    fill_tip(&mut nid, &tip_text);
+    log(&format!(
+        "tray tip: {} (status={})",
+        TRAY_TIP,
+        if ok { "green" } else { "red" }
+    ));
+    let ok_add = Shell_NotifyIconW(NIM_ADD, &nid);
+    if ok_add.as_bool() {
         nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
         app().tray_added = true;
+        apply_tray(&mut nid, icon, &tip_text);
         log("tray icon added");
     } else {
         log("Shell_NotifyIcon NIM_ADD failed");
     }
 }
 
-unsafe fn delete_tray() {
-    if !app().tray_added {
+unsafe fn update_tray_status(ok: bool) {
+    let st = app();
+    if !st.tray_added || st.arke_ok == Some(ok) {
         return;
     }
-    let hwnd = app().panel;
+    let icon = if ok { st.icon_green } else { st.icon_red };
+    if icon.0.is_null() {
+        return;
+    }
+    st.arke_ok = Some(ok);
+    st.tray_icon = icon;
+    let tip_text = tray_tip_text(ok);
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
+    nid.hWnd = st.panel;
     nid.uID = 1;
-    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    app().tray_added = false;
+    nid.uCallbackMessage = WM_TRAY;
+    apply_tray(&mut nid, icon, &tip_text);
+    log(&format!(
+        "tray status: {}",
+        if ok { "green (arke recognized)" } else { "red (unrecognized)" }
+    ));
+}
+
+unsafe fn refresh_tray_status() {
+    let ok = poll_arke_state();
+    update_tray_status(ok);
+}
+
+unsafe fn delete_tray() {
+    let st = app();
+    if st.tray_added {
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = st.panel;
+        nid.uID = 1;
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        st.tray_added = false;
+    }
+    for icon in [st.tray_icon, st.icon_green, st.icon_red] {
+        if !icon.0.is_null() {
+            let _ = DestroyIcon(icon);
+        }
+    }
+    st.tray_icon = HICON(null_mut());
+    st.icon_green = HICON(null_mut());
+    st.icon_red = HICON(null_mut());
 }
 
 unsafe fn apply_font(st: &mut AppState) {
@@ -2214,5 +2488,42 @@ mod tests {
         }
         let _ = fs::remove_file(&out);
         assert!(content.contains(r"C:\ArkeTest"), "content={content:?}");
+    }
+
+    #[test]
+    fn recognized_state_requires_windows_array_without_error() {
+        assert!(is_recognized_state(r#"{"v":1,"windows":[]}"#));
+        assert!(is_recognized_state(
+            r#"{"v":1,"windows":[{"active":true,"tabs":[]}]}"#
+        ));
+        assert!(!is_recognized_state(r#"{"error":{"code":"busy"}}"#));
+        assert!(!is_recognized_state(r#"{"error":{"code":"busy"},"windows":[]}"#));
+        assert!(!is_recognized_state(r#"{"v":1}"#));
+        assert!(!is_recognized_state(""));
+        assert!(!is_recognized_state("not json"));
+    }
+
+    #[test]
+    fn tray_tip_text_fits_notify_icon_buffer() {
+        for ok in [true, false] {
+            let text = tray_tip_text(ok);
+            assert!(text.starts_with(TRAY_TIP));
+            assert!(text.encode_utf16().count() < 127, "tip too long: {text}");
+        }
+        assert!(tray_tip_text(true).contains("已识别"));
+        assert!(tray_tip_text(false).contains("无法识别"));
+    }
+
+    #[test]
+    fn indicator_icon_is_created() {
+        let green = unsafe { make_indicator_icon(16, ICON_GREEN_FILL, ICON_GREEN_EDGE) };
+        let red = unsafe { make_indicator_icon(16, ICON_RED_FILL, ICON_RED_EDGE) };
+        assert!(!green.0.is_null());
+        assert!(!red.0.is_null());
+        assert_ne!(green.0, red.0);
+        unsafe {
+            let _ = DestroyIcon(green);
+            let _ = DestroyIcon(red);
+        }
     }
 }
