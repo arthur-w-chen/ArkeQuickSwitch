@@ -13,19 +13,27 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use windows::core::{w, BOOL, PCWSTR, PWSTR};
+use windows::core::{w, BOOL, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HLOCAL, HWND,
-    LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, LocalFree, COLORREF, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE,
+    HINSTANCE, HLOCAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, CreateFontIndirectW, DeleteObject, GetMonitorInfoW,
-    GetObjectW, GetStockObject, MonitorFromWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DEFAULT_GUI_FONT, DIB_RGB_COLORS, FONT_CHARSET, HBRUSH, HFONT, HGDIOBJ, LOGFONTW,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateBitmap, CreateDIBSection, CreateFontIndirectW, CreateSolidBrush, DeleteObject,
+    DrawFocusRect, DrawTextW, FillRect, FrameRect, GetDC, GetMonitorInfoW, GetObjectW,
+    GetStockObject, GetSysColorBrush, GetTextMetricsW, InvalidateRect, MonitorFromWindow,
+    RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, COLOR_WINDOW, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, HBRUSH, HDC,
+    HFONT, HGDIOBJ, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -34,6 +42,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseFontW, CF_EFFECTS, CF_FORCEFONTEXIST, CF_INITTOLOGFONTSTRUCT, CF_SCREENFONTS, CHOOSEFONTW,
+};
+use windows::Win32::UI::Controls::{
+    SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+    ODT_BUTTON,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, EnableWindow, RegisterHotKey, UnregisterHotKey, KEYBD_EVENT_FLAGS,
@@ -47,8 +59,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const BUILD_ID: &str = "20261220.1";
+const BUILD_ID: &str = "20261226.1";
 const TRAY_TIP: &str = "ArkeQuickSwitch-快速跳转到Arke打开的文件夹";
+/// uxtheme.dll undocumented exports (Windows 10 1809+): SetPreferredAppMode / FlushMenuThemes.
+const UXT_SET_PREFERRED_APP_MODE: usize = 135;
+const UXT_FLUSH_MENU_THEMES: usize = 136;
 /// Timer tick (600 ms) cadence for re-checking Arke for the tray status icon.
 const TRAY_POLL_TICKS: u32 = 5;
 // Indicator colours, RGB.
@@ -188,6 +203,7 @@ struct Settings {
     font_size: i32,
     font_weight: i32,
     font_italic: bool,
+    theme: ThemeMode,
 }
 
 impl Default for Settings {
@@ -202,6 +218,7 @@ impl Default for Settings {
             font_size: 0,
             font_weight: 400,
             font_italic: false,
+            theme: ThemeMode::Auto,
         }
     }
 }
@@ -236,6 +253,7 @@ impl Settings {
                 "fontsize" => s.font_size = parse_i32(val, s.font_size),
                 "fontweight" => s.font_weight = parse_i32(val, s.font_weight),
                 "fontitalic" => s.font_italic = parse_bool(val, s.font_italic),
+                "theme" => s.theme = parse_theme(val),
                 _ => {}
             }
         }
@@ -260,6 +278,7 @@ impl Settings {
             "FontItalic={}\r\n",
             if self.font_italic { 1 } else { 0 }
         ));
+        text.push_str(&format!("Theme={}\r\n", self.theme.as_str()));
         let _ = fs::write(Settings::path(), text);
     }
 }
@@ -274,6 +293,193 @@ fn parse_bool(s: &str, fallback: bool) -> bool {
 
 fn parse_i32(s: &str, fallback: i32) -> i32 {
     s.trim().parse::<i32>().unwrap_or(fallback)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+}
+
+fn parse_theme(s: &str) -> ThemeMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "light" | "浅色" => ThemeMode::Light,
+        "dark" | "深色" => ThemeMode::Dark,
+        _ => ThemeMode::Auto,
+    }
+}
+
+impl ThemeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "auto",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "跟随系统",
+            ThemeMode::Light => "浅色",
+            ThemeMode::Dark => "深色",
+        }
+    }
+}
+
+/// Resolve the effective theme: `auto` follows the system app theme,
+/// `light`/`dark` force the palette regardless of the system setting.
+fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        ThemeMode::Auto => system_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    }
+}
+
+/// uxtheme `PreferredAppMode` values passed to ordinal 135.
+fn preferred_app_mode(mode: ThemeMode) -> i32 {
+    match mode {
+        // Default=0, AllowDark=1 (follow system), ForceDark=2, ForceLight=3.
+        ThemeMode::Auto => 1,
+        ThemeMode::Dark => 2,
+        ThemeMode::Light => 3,
+    }
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+/// Colours used by the owner-drawn panel, list box and buttons.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Palette {
+    dark: bool,
+    panel_bg: COLORREF,
+    list_bg: COLORREF,
+    list_text: COLORREF,
+    list_sel_bg: COLORREF,
+    list_sel_text: COLORREF,
+    btn_bg: COLORREF,
+    btn_pressed: COLORREF,
+    btn_border: COLORREF,
+    btn_text: COLORREF,
+    btn_disabled_text: COLORREF,
+    focus: COLORREF,
+}
+
+impl Palette {
+    fn for_mode(dark: bool) -> Palette {
+        if dark {
+            Palette {
+                dark,
+                panel_bg: rgb(0x20, 0x20, 0x20),
+                list_bg: rgb(0x2B, 0x2B, 0x2B),
+                list_text: rgb(0xE6, 0xE6, 0xE6),
+                list_sel_bg: rgb(0x26, 0x4F, 0x78),
+                list_sel_text: rgb(0xFF, 0xFF, 0xFF),
+                btn_bg: rgb(0x3A, 0x3A, 0x3A),
+                btn_pressed: rgb(0x2A, 0x2A, 0x2A),
+                btn_border: rgb(0x5A, 0x5A, 0x5A),
+                btn_text: rgb(0xE6, 0xE6, 0xE6),
+                btn_disabled_text: rgb(0x8C, 0x8C, 0x8C),
+                focus: rgb(0x60, 0xA5, 0xFA),
+            }
+        } else {
+            Palette {
+                dark,
+                panel_bg: rgb(0xFF, 0xFF, 0xFF),
+                list_bg: rgb(0xFF, 0xFF, 0xFF),
+                list_text: rgb(0x1F, 0x1F, 0x1F),
+                list_sel_bg: rgb(0x00, 0x78, 0xD7),
+                list_sel_text: rgb(0xFF, 0xFF, 0xFF),
+                btn_bg: rgb(0xF3, 0xF3, 0xF3),
+                btn_pressed: rgb(0xD6, 0xD6, 0xD6),
+                btn_border: rgb(0xAD, 0xAD, 0xAD),
+                btn_text: rgb(0x1F, 0x1F, 0x1F),
+                btn_disabled_text: rgb(0x6D, 0x6D, 0x6D),
+                focus: rgb(0x00, 0x78, 0xD7),
+            }
+        }
+    }
+}
+
+/// Read HKCU\...\Themes\Personalize\AppsUseLightTheme. Returns true when the
+/// user has selected the dark app theme (value 0); missing value = light.
+fn system_uses_dark() -> bool {
+    unsafe {
+        let mut light: u32 = 1;
+        let mut size = size_of::<u32>() as u32;
+        let r = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut u32 as *mut c_void),
+            Some(&mut size),
+        );
+        r == ERROR_SUCCESS && light == 0
+    }
+}
+
+unsafe fn uxtheme_ordinal(ordinal: usize) -> Option<unsafe extern "system" fn() -> isize> {
+    let module = match GetModuleHandleW(w!("uxtheme.dll")) {
+        Ok(m) => m,
+        Err(_) => match LoadLibraryW(w!("uxtheme.dll")) {
+            Ok(m) => m,
+            Err(_) => return None,
+        },
+    };
+    GetProcAddress(module, PCSTR(ordinal as *const u8))
+}
+
+/// uxtheme ordinal 135: let menus / common dialogs follow the chosen app mode.
+unsafe fn set_preferred_app_mode(mode: ThemeMode) {
+    type Fn = unsafe extern "system" fn(i32) -> i32;
+    if let Some(f) = uxtheme_ordinal(UXT_SET_PREFERRED_APP_MODE) {
+        let f: Fn = std::mem::transmute(f);
+        let _ = f(preferred_app_mode(mode));
+    }
+}
+
+/// uxtheme ordinal 136: flush cached menu themes after a mode change.
+unsafe fn flush_menu_themes() {
+    type Fn = unsafe extern "system" fn();
+    if let Some(f) = uxtheme_ordinal(UXT_FLUSH_MENU_THEMES) {
+        let f: Fn = std::mem::transmute(f);
+        f();
+    }
+}
+
+/// Dark title bar via DWM; attribute 19 for Windows 10 1809-1903, 20 for 2004+.
+unsafe fn set_dark_titlebar(hwnd: HWND, dark: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let value = BOOL(if dark { 1 } else { 0 });
+    let ptr = &value as *const BOOL as *const c_void;
+    let size = size_of::<BOOL>() as u32;
+    if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ptr, size).is_err() {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(19), ptr, size);
+    }
+}
+
+unsafe fn fill_rect_color(hdc: HDC, rc: &RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    if !brush.0.is_null() {
+        let _ = FillRect(hdc, rc, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+unsafe fn frame_rect_color(hdc: HDC, rc: &RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    if !brush.0.is_null() {
+        let _ = FrameRect(hdc, rc, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
 }
 
 #[derive(Clone, Default)]
@@ -776,6 +982,12 @@ struct AppState {
     exiting: bool,
     font: HFONT,
     font_owned: bool,
+    palette: Palette,
+    theme_dark: bool,
+    theme_initialized: bool,
+    applying_theme: bool,
+    bg_brush: HBRUSH,
+    list_brush: HBRUSH,
 }
 
 impl AppState {
@@ -812,6 +1024,12 @@ impl AppState {
             exiting: false,
             font: HFONT(null_mut()),
             font_owned: false,
+            palette: Palette::for_mode(false),
+            theme_dark: false,
+            theme_initialized: false,
+            applying_theme: false,
+            bg_brush: HBRUSH(null_mut()),
+            list_brush: HBRUSH(null_mut()),
         }
     }
 }
@@ -832,7 +1050,15 @@ unsafe fn create_controls(hwnd: HWND) {
         Err(_) => HINSTANCE(null_mut()),
     };
     let list_style = WINDOW_STYLE(
-        WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_HSCROLL.0 | 0x0001 | WS_BORDER.0,
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_VSCROLL.0
+            | WS_HSCROLL.0
+            | WS_BORDER.0
+            | LBS_NOTIFY as u32
+            | LBS_NOINTEGRALHEIGHT as u32
+            | LBS_OWNERDRAWFIXED as u32
+            | LBS_HASSTRINGS as u32,
     );
     let list = match CreateWindowExW(
         WINDOW_EX_STYLE(0),
@@ -889,7 +1115,9 @@ unsafe fn create_controls(hwnd: HWND) {
     )
     .unwrap_or(HWND(null_mut()));
 
-    let btn_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    let btn_style = WINDOW_STYLE(
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+    );
     let btn_jump = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("BUTTON"),
@@ -977,6 +1205,227 @@ unsafe fn create_controls(hwnd: HWND) {
     st.btn_close = btn_close;
     st.btn_font = btn_font;
     apply_font(st);
+}
+
+/// Apply the effective theme (palette, brushes, title bar, control themes).
+/// Re-applies only when the resolved dark/light state changes or on first call.
+unsafe fn apply_theme(st: &mut AppState, system_dark: bool, reason: &str) {
+    let mode = st.settings.theme;
+    let dark = resolve_dark(mode, system_dark);
+    if st.theme_initialized && st.theme_dark == dark {
+        return;
+    }
+    st.applying_theme = true;
+    st.theme_dark = dark;
+    st.theme_initialized = true;
+    st.palette = Palette::for_mode(dark);
+
+    // Menus and common dialogs: auto follows the system, light/dark force the mode.
+    set_preferred_app_mode(mode);
+    flush_menu_themes();
+
+    // Keep control themes (scroll bars, menu look) in sync; DarkMode_Explorer is an
+    // undocumented uxtheme theme name that only exists on Windows 10 1809+.
+    let sub_app = if dark {
+        w!("DarkMode_Explorer")
+    } else {
+        PCWSTR::null()
+    };
+    let _ = SetWindowTheme(st.panel, sub_app, PCWSTR::null());
+    let _ = SetWindowTheme(st.list, sub_app, PCWSTR::null());
+    for button in [
+        st.btn_jump,
+        st.btn_term,
+        st.btn_font,
+        st.btn_refresh,
+        st.btn_close,
+    ] {
+        let _ = SetWindowTheme(button, sub_app, PCWSTR::null());
+    }
+
+    set_dark_titlebar(st.panel, dark);
+
+    let new_bg = CreateSolidBrush(st.palette.panel_bg);
+    if !new_bg.0.is_null() {
+        let old = st.bg_brush;
+        st.bg_brush = new_bg;
+        if !old.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(old.0));
+        }
+    }
+    let new_list = CreateSolidBrush(st.palette.list_bg);
+    if !new_list.0.is_null() {
+        let old = st.list_brush;
+        st.list_brush = new_list;
+        if !old.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(old.0));
+        }
+    }
+
+    st.applying_theme = false;
+    let panel = st.panel;
+    if !panel.0.is_null() {
+        let _ = InvalidateRect(Some(panel), None, true);
+        let _ = RedrawWindow(
+            Some(panel),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+        );
+    }
+    log(&format!(
+        "theme: {} (mode={} system={} reason={})",
+        if dark { "dark" } else { "light" },
+        mode.as_str(),
+        if system_dark { "dark" } else { "light" },
+        reason
+    ));
+}
+
+/// Re-read the system app theme and apply it when it resolves differently.
+unsafe fn sync_theme(reason: &str) {
+    let system_dark = system_uses_dark();
+    let st = app();
+    apply_theme(st, system_dark, reason);
+}
+
+/// Row height for the owner-drawn list box based on its current font.
+unsafe fn list_item_height(list: HWND) -> i32 {
+    let hdc = GetDC(Some(list));
+    if hdc.0.is_null() {
+        return 22;
+    }
+    let font = HFONT(
+        SendMessageW(list, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0 as *mut c_void,
+    );
+    let old = if !font.0.is_null() {
+        SelectObject(hdc, HGDIOBJ(font.0))
+    } else {
+        HGDIOBJ(null_mut())
+    };
+    let mut tm = TEXTMETRICW::default();
+    let height = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+        tm.tmHeight + 8
+    } else {
+        22
+    };
+    if !old.0.is_null() {
+        SelectObject(hdc, old);
+    }
+    ReleaseDC(Some(list), hdc);
+    height.max(18)
+}
+
+unsafe fn update_list_item_height(st: &AppState) {
+    if !st.list.0.is_null() {
+        let height = list_item_height(st.list);
+        let _ = SendMessageW(
+            st.list,
+            LB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(height as isize)),
+        );
+    }
+}
+
+unsafe fn draw_button_item(dis: &DRAWITEMSTRUCT) {
+    let pal = app().palette;
+    let hdc = dis.hDC;
+    let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
+    let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+
+    fill_rect_color(hdc, &dis.rcItem, if pressed { pal.btn_pressed } else { pal.btn_bg });
+    let border = if focused { pal.focus } else { pal.btn_border };
+    frame_rect_color(hdc, &dis.rcItem, border);
+
+    let mut buf = [0u16; 128];
+    let n = GetWindowTextW(dis.hwndItem, &mut buf);
+    let mut text: Vec<u16> = if n > 0 {
+        buf[..n as usize].to_vec()
+    } else {
+        Vec::new()
+    };
+    if text.is_empty() {
+        return;
+    }
+    let mut rc = dis.rcItem;
+    if pressed {
+        rc.left += 1;
+        rc.top += 1;
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(
+        hdc,
+        if disabled {
+            pal.btn_disabled_text
+        } else {
+            pal.btn_text
+        },
+    );
+    DrawTextW(
+        hdc,
+        &mut text,
+        &mut rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+unsafe fn draw_list_item(dis: &DRAWITEMSTRUCT) {
+    let pal = app().palette;
+    let hdc = dis.hDC;
+    let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+    let bg = if selected {
+        pal.list_sel_bg
+    } else {
+        pal.list_bg
+    };
+    fill_rect_color(hdc, &dis.rcItem, bg);
+    if dis.itemID == u32::MAX {
+        return;
+    }
+    let fg = if selected {
+        pal.list_sel_text
+    } else {
+        pal.list_text
+    };
+    // LBS_HASSTRINGS: read the item text back from the list box. itemData may be
+    // null for items added with LB_ADDSTRING, so it is not used.
+    let len = SendMessageW(
+        dis.hwndItem,
+        LB_GETTEXTLEN,
+        Some(WPARAM(dis.itemID as usize)),
+        Some(LPARAM(0)),
+    )
+    .0;
+    if len > 0 {
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = SendMessageW(
+            dis.hwndItem,
+            LB_GETTEXT,
+            Some(WPARAM(dis.itemID as usize)),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
+        )
+        .0;
+        if n > 0 {
+            let mut text: Vec<u16> = buf[..n as usize].to_vec();
+            let mut rc = dis.rcItem;
+            rc.left += 8;
+            rc.right -= 4;
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, fg);
+            DrawTextW(
+                hdc,
+                &mut text,
+                &mut rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+    }
+    if focused {
+        let _ = DrawFocusRect(hdc, &dis.rcItem);
+    }
 }
 
 unsafe fn layout(hwnd: HWND) {
@@ -1559,6 +2008,8 @@ unsafe fn on_timer() {
     if app().tray_tick >= TRAY_POLL_TICKS {
         app().tray_tick = 0;
         refresh_tray_status();
+        // Fallback for missed WM_SETTINGCHANGE broadcasts: re-check system theme.
+        sync_theme("poll");
     }
 
     let pending = app().pending;
@@ -1898,6 +2349,7 @@ unsafe fn apply_font(st: &mut AppState) {
             );
         }
     }
+    update_list_item_height(st);
 
     let old = st.font;
     let old_owned = st.font_owned;
@@ -2005,16 +2457,22 @@ unsafe fn show_about() {
     } else {
         format!("{} {}pt", settings.font_name, settings.font_size)
     };
+    let effective_dark = resolve_dark(settings.theme, system_uses_dark());
+    let current_theme = if effective_dark { "深色" } else { "浅色" };
+    let theme = format!("{}（当前{}）", settings.theme.label(), current_theme);
     let msg = format!(
-        "ArkeQuickSwitch v{}\r\nBuild {}\r\n\r\nArke: {}\r\n界面字体: {}\r\n日志: {}\r\n\r\nCtrl+G          跳到 Arke 当前文件夹\r\nCtrl+Shift+G    显示/隐藏文件夹面板\r\nCtrl+Alt+T      终端在此处\r\nCtrl+Alt+Q      退出",
+        "ArkeQuickSwitch v{}\r\nBuild {}\r\n\r\nArke: {}\r\n界面字体: {}\r\n界面主题: {}\r\n日志: {}\r\n\r\nCtrl+G          跳到 Arke 当前文件夹\r\nCtrl+Shift+G    显示/隐藏文件夹面板\r\nCtrl+Alt+T      终端在此处\r\nCtrl+Alt+Q      退出",
         APP_VERSION,
         BUILD_ID,
         arke,
         font,
+        theme,
         app_dir().join("arke-quickswitch.log").display()
     );
     let text = wide(&msg);
     let title = wide("关于 ArkeQuickSwitch");
+    set_preferred_app_mode(settings.theme);
+    flush_menu_themes();
     MessageBoxW(
         None,
         PCWSTR(text.as_ptr()),
@@ -2115,6 +2573,14 @@ unsafe fn exit_app() {
         app().font_owned = false;
     }
     delete_tray();
+    let st = app();
+    for brush in [st.bg_brush, st.list_brush] {
+        if !brush.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+    st.bg_brush = HBRUSH(null_mut());
+    st.list_brush = HBRUSH(null_mut());
     let _ = DestroyWindow(panel);
     PostQuitMessage(0);
     log("exit");
@@ -2133,6 +2599,71 @@ unsafe extern "system" fn panel_wndproc(
         }
         WM_SIZE => {
             layout(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => {
+            let st = app();
+            if !st.bg_brush.0.is_null() {
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let _ = FillRect(HDC(wparam.0 as *mut c_void), &rc, st.bg_brush);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
+            let st = app();
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let control = HWND(lparam.0 as *mut c_void);
+            let is_list = control == st.list;
+            let bg = if is_list {
+                st.palette.list_bg
+            } else {
+                st.palette.panel_bg
+            };
+            SetTextColor(hdc, st.palette.list_text);
+            SetBkColor(hdc, bg);
+            let brush = if is_list && !st.list_brush.0.is_null() {
+                st.list_brush
+            } else if !st.bg_brush.0.is_null() {
+                st.bg_brush
+            } else {
+                GetSysColorBrush(COLOR_WINDOW)
+            };
+            LRESULT(brush.0 as isize)
+        }
+        WM_MEASUREITEM => {
+            let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+            if mis.CtlID == ID_LIST as u32 {
+                mis.itemHeight = 22;
+                mis.itemWidth = 0;
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if dis.CtlID == ID_LIST as u32 {
+                draw_list_item(dis);
+                LRESULT(1)
+            } else if dis.CtlType == ODT_BUTTON {
+                draw_button_item(dis);
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_SETTINGCHANGE => {
+            if !app().applying_theme {
+                sync_theme("settingchange");
+            }
+            LRESULT(0)
+        }
+        WM_THEMECHANGED => {
+            if !app().applying_theme {
+                sync_theme("themechanged");
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -2422,6 +2953,8 @@ Build {}
             panel.0 as usize, reply.0 as usize
         ));
 
+        sync_theme("startup");
+
         add_tray(panel);
 
         let hook = SetWinEventHook(
@@ -2525,5 +3058,51 @@ mod tests {
             let _ = DestroyIcon(green);
             let _ = DestroyIcon(red);
         }
+    }
+
+    #[test]
+    fn theme_parsing_defaults_to_auto() {
+        assert_eq!(parse_theme("auto"), ThemeMode::Auto);
+        assert_eq!(parse_theme("DARK"), ThemeMode::Dark);
+        assert_eq!(parse_theme(" light "), ThemeMode::Light);
+        assert_eq!(parse_theme("深色"), ThemeMode::Dark);
+        assert_eq!(parse_theme("浅色"), ThemeMode::Light);
+        assert_eq!(parse_theme(""), ThemeMode::Auto);
+        assert_eq!(parse_theme("unknown"), ThemeMode::Auto);
+        assert_eq!(ThemeMode::Auto.as_str(), "auto");
+        assert_eq!(ThemeMode::Dark.as_str(), "dark");
+        assert_eq!(ThemeMode::Light.as_str(), "light");
+    }
+
+    #[test]
+    fn auto_theme_follows_system_while_overrides_force_palette() {
+        assert!(resolve_dark(ThemeMode::Auto, true));
+        assert!(!resolve_dark(ThemeMode::Auto, false));
+        assert!(resolve_dark(ThemeMode::Dark, false));
+        assert!(resolve_dark(ThemeMode::Dark, true));
+        assert!(!resolve_dark(ThemeMode::Light, true));
+        assert!(!resolve_dark(ThemeMode::Light, false));
+    }
+
+    #[test]
+    fn palette_contrast_differs_between_modes() {
+        let dark = Palette::for_mode(true);
+        let light = Palette::for_mode(false);
+        assert!(dark.dark && !light.dark);
+        assert_ne!(dark.panel_bg, light.panel_bg);
+        assert_ne!(dark.list_bg, light.list_bg);
+        // Dark mode: light text on a dark background (luminance check).
+        let lum = |c: COLORREF| ((c.0 & 0xFF) + ((c.0 >> 8) & 0xFF) + ((c.0 >> 16) & 0xFF)) / 3;
+        assert!(lum(dark.list_text) > lum(dark.list_bg));
+        assert!(lum(dark.btn_text) > lum(dark.btn_bg));
+        assert!(lum(dark.list_sel_text) > lum(dark.list_sel_bg));
+        assert!(lum(light.list_text) < lum(light.list_bg));
+    }
+
+    #[test]
+    fn preferred_app_mode_matches_theme_choice() {
+        assert_eq!(preferred_app_mode(ThemeMode::Auto), 1); // AllowDark
+        assert_eq!(preferred_app_mode(ThemeMode::Dark), 2); // ForceDark
+        assert_eq!(preferred_app_mode(ThemeMode::Light), 3); // ForceLight
     }
 }

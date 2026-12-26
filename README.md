@@ -6,16 +6,16 @@
 
 - 语言：Rust（windows-rs 0.62 + serde_json）
 - 形态：单 exe，无安装、无服务、无驱动、无需管理员权限
-- 版本：`0.2.2`（构建号 `20261220.1`）
+- 版本：`0.3.0`（构建号 `20261226.1`）
 - 许可：MIT
 
 ## 下载
 
-最新版：**ArkeQuickSwitch v0.2.2（Build 20261220.1）**
+最新版：**ArkeQuickSwitch v0.3.0（Build 20261226.1）**
 
-- [下载 ArkeQuickSwitch-v0.2.2.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.2.2/ArkeQuickSwitch-v0.2.2.exe)
-- 单文件，免安装；Windows 10/11 x64。
-- SHA256：`7a7ce1c6e08e0a405a95f1b4f5d17f6827c99e9c9f399439d17bb9d009626948`
+- [下载 ArkeQuickSwitch-v0.3.0.exe](https://github.com/arthur-w-chen/ArkeQuickSwitch/releases/download/v0.3.0/ArkeQuickSwitch-v0.3.0.exe)
+- 单文件，免安装；Windows 10/11 x64；422,400 B。
+- SHA256：`49b5b562d283042d73fd4ba8ff24da4c3d7500389bbbbe793c11a00425fa758e`
 - 未签名；SmartScreen 可能提示，源码可自行审计/重建。
 - `settings.ini` 可选：需要改配置时，把 `settings.example.ini` 复制为 `settings.ini` 放在 exe 同目录。
 
@@ -27,6 +27,7 @@
 | 文件夹面板 | 标准对话框出现时自动显示在对话框下方/上方/右下；列出所有 Arke 窗口、标签、窗格的文件夹；单击/双击跳转；`Ctrl+Shift+G` 显示/隐藏 |
 | 终端在此处 | 面板选中文件夹后点“终端在此处”；或 `Ctrl+Alt+T` 在 Arke 当前文件夹打开；可用 `TerminalCommand` 自定义终端命令 |
 | 界面字体可选 | 面板按钮“字体”或托盘菜单“界面字体...”，打开系统字体对话框；选择后立即应用并持久化 |
+| 深色 / 浅色主题 | 面板、列表、按钮、标题栏、托盘菜单跟随系统应用主题自动切换（默认 `Theme=auto`，也可在 `settings.ini` 指定 `light`/`dark`）；系统切换主题时立即刷新 |
 | 版本号 | 面板标题、托盘菜单“关于 / 版本”、`--about`、`--version`、启动日志均显示版本/构建号 |
 | 托盘 | 方形状态图标：绿色 = 能识别 Arke 状态，红色 = 无法识别（约 3 秒检测一次）；悬停提示 `ArkeQuickSwitch-快速跳转到Arke打开的文件夹` 及 `Arke 状态: 已识别/无法识别`；右键菜单含显示面板、自动显示、终端、字体、关于、退出 |
 | 退出 | 托盘菜单“退出”，或 `Ctrl+Alt+Q`（对话框/面板前台时） |
@@ -55,6 +56,8 @@ cargo build --release
 Copy-Item .\target\release\arke-quick-switch.exe .\ArkeQuickSwitch.exe
 Copy-Item .\settings.example.ini .\settings.ini
 ```
+
+`build.rs` 通过链接器参数 `/MANIFEST:EMBED` + `/MANIFESTINPUT:app.manifest` 嵌入应用清单（Common Controls v6 与 Windows 10/11 兼容性声明），不需要额外 crate 或资源编译器。
 
 或使用：
 
@@ -88,9 +91,10 @@ FontName=          # 留空=系统默认 GUI 字体；选择字体后写入字�
 FontSize=0         # 0=跟随系统默认；选择字体后写入磅值
 FontWeight=400     # 400=常规，700=粗体
 FontItalic=0       # 1=斜体
+Theme=auto         # auto=跟随系统（默认）；light=浅色；dark=深色
 ```
 
-修改后重启工具生效；`AutoPanel` 也可在托盘菜单里切换，会写回本文件。字体也可在面板“字体”按钮或托盘“界面字体...”里选择，立即应用并保存。
+修改后重启工具生效；`AutoPanel` 也可在托盘菜单里切换，会写回本文件。字体也可在面板“字体”按钮或托盘“界面字体...”里选择，立即应用并保存。`Theme=auto` 时运行中随系统主题自动切换，无需重启；`light`/`dark` 为固定配色。
 
 `TerminalCommand` 示例：
 
@@ -109,14 +113,15 @@ TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{pat
 - 托盘状态：定时器每 5 tick（约 3 秒）检测一次。优先 `ArkeWindow` + `WM_COPYDATA`；无 `ArkeWindow` 时先确认存在 `arke.exe` 进程，再调用 `arke.exe --api -`。收到可解析 JSON 且 `windows` 为数组、无 `error` 字段判为“已识别”。
 - 跳转不使用跨进程 `IShellBrowser` 指针：先 `Ctrl+L` 聚焦对话框地址栏，`GetGUIThreadInfo` 取焦点 `Edit`，跨进程 `WM_SETTEXT` 写入路径，再 `Enter` 导航。
 - 面板是原生 Win32 窗口（LISTBOX/STATIC/BUTTON），`SW_SHOWNOACTIVATE + TOPMOST` 显示，不抢对话框焦点。
+- 主题：`system_uses_dark()` 读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`（0=深色，1 或缺失=浅色）；`resolve_dark(Theme, system_dark)` 得出实际模式。`apply_theme` 切换调色板与画刷、`DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` 设置标题栏、`SetWindowTheme("DarkMode_Explorer")` 同步滚动条，并动态调用 `uxtheme.dll` 序号 135/136（`SetPreferredAppMode`/`FlushMenuThemes`）让托盘菜单与系统对话框跟随模式。按钮（`BS_OWNERDRAW`）与列表（`LBS_OWNERDRAWFIXED | LBS_HASSTRINGS`）在 `WM_DRAWITEM` 按调色板自绘。触发：启动、`WM_SETTINGCHANGE`、`WM_THEMECHANGED`、定时器每约 3 秒复查。
 - 字体：`ChooseFontW` + `CreateFontIndirectW` + `WM_SETFONT`；面板隐藏时临时显示 owner，关闭后恢复隐藏。
 - 终端：`TerminalCommand` 先按 `CommandLineToArgvW` 拆分并替换 `{path}`，直接 `CreateProcess` 启动；为空或启动失败时回退内置的 `wt → powershell → cmd` 链。
 
 ## 时序图
 
-- [时序图源（Mermaid，7 图）](docs/sequence-diagrams.md)
+- [时序图源（Mermaid，8 图）](docs/sequence-diagrams.md)
 - [带 SVG 的预览版](docs/sequence-diagrams-preview.md)
-- `docs/diagrams/`：启动、文件对话框→面板、`Ctrl+G`、面板刷新/隐藏、字体、终端、退出
+- `docs/diagrams/`：启动、文件对话框→面板、`Ctrl+G`、面板刷新/隐藏、字体、终端、主题切换、退出
 
 ## 已验证
 
@@ -126,6 +131,7 @@ TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{pat
 - `TerminalCommand` 自定义命令已按实际进程启动验证（`cmd.exe /C` 写入测试文件，路径参数正确）；模板引号拆分与 `{path}` 替换有单元测试覆盖。
 - 托盘悬停提示：`NIM_MODIFY` + `NIF_SHOWTIP` 补发提示，并显示 Arke 状态；右键“退出”结束进程。
 - 托盘状态指示：Arke 运行中（0 窗口时 CLI 返回 `{"v":1,"windows":[]}`）启动日志为 `status=green`；状态判定、提示长度与图标创建有单元测试（`cargo test --release --offline` 7 passed）。
+- 主题（v0.3.0）：`cargo test --release --offline` 11 passed（新增主题解析、自动跟随、调色板对比度、PreferredAppMode 4 个测试）；`Theme=light`/`Theme=dark` 截图确认面板、列表（含选中项）、状态/路径文本、按钮、标题栏配色；`Theme=auto` 下把系统 `AppsUseLightTheme` 由 1 改为 0 并广播 `WM_SETTINGCHANGE("ImmersiveColorSet")`，日志 `theme: dark (mode=auto system=dark reason=settingchange)`，改回后 `theme: light (mode=auto system=light reason=settingchange)`；深色模式下托盘菜单为深色；标准打开对话框出现时面板自动显示并可双击跳转，关闭后隐藏。
 - 字体对话框在面板隐藏/可见时均可打开；选择后立即应用、写入 `settings.ini`，重启后加载。
 - 定制的 Defender 定点扫描未发现威胁；exe 未签名，源码可审计/重建。
 
@@ -137,6 +143,7 @@ TerminalCommand=powershell.exe -NoExit -Command "Set-Location -LiteralPath '{pat
 - 面板尺寸固定；字体过大（如 20pt 以上）可能截断，建议 9–14pt。
 - `TerminalCommand` 不做 shell 展开；第一项必须是可执行文件，`start` 等 cmd 内建命令不适用。自定义进程启动成功但自身立即失败时不会自动回退。
 - 未做多显示器/DPI 专项测试；未实现自动跳转（只在 `Ctrl+G`/双击时跳）。
+- 主题使用 Windows 10 1809+ 的未文档化 uxtheme 接口（`DarkMode_Explorer`、序号 135/136）；这些接口不可用时面板调色板与 DWM 标题栏仍生效，托盘菜单/滚动条回退为系统样式。高对比度主题未做专项适配；“关于”使用系统 `MessageBoxW`，正文由系统绘制。
 - 日志含本机路径；分享前请脱敏。
 
 ## 安全
