@@ -229,12 +229,15 @@ impl Settings {
     }
 
     fn load() -> Settings {
-        let mut s = Settings::default();
         let path = Settings::path();
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => return s,
-        };
+        match fs::read_to_string(&path) {
+            Ok(t) => Settings::parse(&t),
+            Err(_) => Settings::default(),
+        }
+    }
+
+    fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -247,7 +250,7 @@ impl Settings {
                 "autopanel" => s.auto_panel = parse_bool(val, s.auto_panel),
                 "panelwidth" => s.panel_width = parse_i32(val, s.panel_width),
                 "panelheight" => s.panel_height = parse_i32(val, s.panel_height),
-                "arkexe" => s.arke_exe = val.to_string(),
+                "arkeexe" | "arkexe" => s.arke_exe = val.to_string(),
                 "terminalcommand" => s.terminal_command = val.to_string(),
                 "fontname" => s.font_name = val.to_string(),
                 "fontsize" => s.font_size = parse_i32(val, s.font_size),
@@ -964,6 +967,7 @@ struct AppState {
     btn_font: HWND,
     reply: HWND,
     watched: HWND,
+    dismissed_dialog: HWND,
     pending: HWND,
     pending_ticks: u32,
     refresh_ticks: u32,
@@ -1006,6 +1010,7 @@ impl AppState {
             btn_font: HWND(null_mut()),
             reply: HWND(null_mut()),
             watched: HWND(null_mut()),
+            dismissed_dialog: HWND(null_mut()),
             pending: HWND(null_mut()),
             pending_ticks: 0,
             refresh_ticks: 0,
@@ -1583,6 +1588,21 @@ unsafe fn hide_panel() {
     }
 }
 
+/// Hide the panel on an explicit user close/toggle action and remember the
+/// currently watched file dialog so returning foreground focus to that dialog
+/// does not immediately auto-show the panel again.
+unsafe fn dismiss_panel() {
+    let watched = app().watched;
+    if !watched.0.is_null() {
+        app().dismissed_dialog = watched;
+    }
+    hide_panel();
+}
+
+fn should_auto_show_panel(auto_panel: bool, dialog: HWND, dismissed_dialog: HWND) -> bool {
+    auto_panel && (dismissed_dialog.0.is_null() || dismissed_dialog != dialog)
+}
+
 unsafe fn position_and_show(panel: HWND, dialog: HWND, width: i32, height: i32) {
     log(&format!(
         "position_and_show panel=0x{:X} dialog=0x{:X}",
@@ -1635,8 +1655,7 @@ unsafe fn position_and_show(panel: HWND, dialog: HWND, width: i32, height: i32) 
     app().last_rect = r;
 }
 
-unsafe fn show_panel_for_dialog(dialog: HWND) {
-    let snap = get_state(false);
+unsafe fn show_panel_for_dialog_with_snapshot(dialog: HWND, snap: Snapshot) {
     log(&format!(
         "show_panel_for_dialog folders={} panel=0x{:X}",
         snap.panes.iter().filter(|p| p.is_folder()).count(),
@@ -1644,9 +1663,15 @@ unsafe fn show_panel_for_dialog(dialog: HWND) {
     ));
     let st = app();
     st.watched = dialog;
+    st.dismissed_dialog = HWND(null_mut());
     update_snapshot(st, snap);
     let (w, h) = (st.settings.panel_width, st.settings.panel_height);
     position_and_show(st.panel, dialog, w, h);
+}
+
+unsafe fn show_panel_for_dialog(dialog: HWND) {
+    let snap = get_state(true);
+    show_panel_for_dialog_with_snapshot(dialog, snap);
 }
 
 unsafe fn show_standalone() {
@@ -1807,9 +1832,7 @@ unsafe fn terminal_selected() {
 }
 
 unsafe fn refresh_panel() {
-    let watched = app().watched;
-    let allow = !is_file_dialog(watched);
-    let snap = get_state(allow);
+    let snap = get_state(true);
     let st = app();
     update_snapshot(st, snap);
 }
@@ -1859,7 +1882,7 @@ unsafe fn show_panel() {
 unsafe fn toggle_panel() {
     let panel = app().panel;
     if IsWindowVisible(panel).as_bool() {
-        hide_panel();
+        dismiss_panel();
     } else {
         show_panel();
     }
@@ -1935,26 +1958,29 @@ unsafe fn unregister_hotkeys() {
 }
 
 unsafe fn activate_dialog(dialog: HWND) {
-    let auto = {
+    let (auto, dismissed) = {
         let st = app();
         st.watched = dialog;
+        if st.dismissed_dialog != dialog {
+            st.dismissed_dialog = HWND(null_mut());
+        }
         st.pending = HWND(null_mut());
         st.pending_ticks = 0;
-        st.auto_panel
+        (st.auto_panel, st.dismissed_dialog)
     };
     register_hotkeys();
     log(&format!("file dialog 0x{:X}", dialog.0 as usize));
-    if !auto {
+    if !should_auto_show_panel(auto, dialog, dismissed) {
         return;
     }
-    let snap = get_state(false);
+    let snap = get_state(arke_process_running());
     log(&format!(
         "activate_dialog snap_folders={} windows={}",
         snap.panes.iter().filter(|p| p.is_folder()).count(),
         snap.windows
     ));
     if snap.has_folders() {
-        show_panel_for_dialog(dialog);
+        show_panel_for_dialog_with_snapshot(dialog, snap);
     } else {
         hide_panel();
     }
@@ -1964,6 +1990,7 @@ unsafe fn clear_dialog() {
     {
         let st = app();
         st.watched = HWND(null_mut());
+        st.dismissed_dialog = HWND(null_mut());
         st.pending = HWND(null_mut());
         st.pending_ticks = 0;
     }
@@ -1997,7 +2024,7 @@ unsafe fn on_command(wparam: usize) {
         ID_JUMP => jump_selected(),
         ID_TERMINAL => terminal_selected(),
         ID_REFRESH => refresh_panel(),
-        ID_CLOSE => hide_panel(),
+        ID_CLOSE => dismiss_panel(),
         ID_FONT => choose_font(),
         _ => {}
     }
@@ -2055,10 +2082,20 @@ unsafe fn on_timer() {
     app().refresh_ticks += 1;
     if app().refresh_ticks >= 3 {
         app().refresh_ticks = 0;
-        let allow = !is_file_dialog(watched);
-        let snap = get_state(allow);
-        let st = app();
-        update_snapshot(st, snap);
+        if is_file_dialog(watched) {
+            if let Some(json) = ask_copy_data() {
+                let snap = parse_state(&json);
+                let st = app();
+                update_snapshot(st, snap);
+            } else if !arke_process_running() {
+                let st = app();
+                update_snapshot(st, Snapshot::default());
+            }
+        } else {
+            let snap = get_state(arke_process_running());
+            let st = app();
+            update_snapshot(st, snap);
+        }
     }
 }
 
@@ -2679,7 +2716,7 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            hide_panel();
+            dismiss_panel();
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -3104,5 +3141,30 @@ mod tests {
         assert_eq!(preferred_app_mode(ThemeMode::Auto), 1); // AllowDark
         assert_eq!(preferred_app_mode(ThemeMode::Dark), 2); // ForceDark
         assert_eq!(preferred_app_mode(ThemeMode::Light), 3); // ForceLight
+    }
+
+    #[test]
+    fn settings_parse_supports_arke_exe_and_legacy_typo() {
+        let s = Settings::parse("ArkeExe=C:\\Programs\\Arke\\arke.exe\r\n");
+        assert_eq!(s.arke_exe, r"C:\Programs\Arke\arke.exe");
+
+        let legacy = Settings::parse("ArkExe=C:\\Legacy\\arke.exe\n");
+        assert_eq!(legacy.arke_exe, r"C:\Legacy\arke.exe");
+
+        let both = Settings::parse("ArkExe=C:\\Legacy\\arke.exe\nArkeExe=C:\\New\\arke.exe\n");
+        assert_eq!(both.arke_exe, r"C:\New\arke.exe");
+    }
+
+    #[test]
+    fn should_auto_show_panel_respects_dismissed_dialog() {
+        let dlg1 = HWND(0x1001 as *mut c_void);
+        let dlg2 = HWND(0x1002 as *mut c_void);
+        let none = HWND(null_mut());
+
+        assert!(should_auto_show_panel(true, dlg1, none));
+        assert!(!should_auto_show_panel(true, dlg1, dlg1));
+        assert!(should_auto_show_panel(true, dlg2, dlg1));
+        assert!(!should_auto_show_panel(false, dlg1, none));
+        assert!(!should_auto_show_panel(false, dlg2, dlg1));
     }
 }
